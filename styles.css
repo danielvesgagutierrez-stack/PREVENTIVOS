@@ -123,6 +123,8 @@ input.campo, textarea.campo, select.campo {
 }
 input.campo:focus, textarea.campo:focus, select.campo:focus { border-color: var(--teal); box-shadow: 0 0 0 3px rgba(15,118,110,.12); }
 textarea.campo { min-height: 78px; resize: vertical; }
+input.campo.serial-opcional.vacio-ok { border-color: #92D050; background: #f3fbeb; }
+input.campo.serial-opcional.vacio-ok:focus { border-color: #92D050; box-shadow: 0 0 0 3px rgba(146,208,80,.18); }
 
 .estado-btn {
   border: 2px solid transparent; border-radius: 14px; padding: 14px 8px; text-align: left;

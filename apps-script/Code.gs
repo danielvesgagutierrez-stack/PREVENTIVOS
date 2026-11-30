@@ -17,7 +17,7 @@
  * 4) Pega la URL en Datos en la app (clave: udes2026).
  */
 const TOKEN = 'udes2026';
-const VERSION = '2026-11-20j'; // se muestra en Datos para confirmar que está desplegado
+const VERSION = '2026-11-20k'; // se muestra en Datos para confirmar que está desplegado
 let diagEscritura = { fallos: [] }; // se guarda en doPost y se lee desde la app
 const FONDOS = {
   OK: '#92D050',
@@ -70,12 +70,14 @@ function estadoDeColor(hex) {
 const HEADERS = [
   'EDIFICIO', 'PISO', 'OFICINA', 'SERIAL UDES', 'TIPO EQUIPO', 'FECHA PROGRAMADA',
   'FECHA EJECUTADA', 'TÉCNICO', 'SEMESTRE', 'TIEMPO EJECUCIÓN', 'FECHA SEGUIMIENTO', 'OBSERVACIONES',
+  'SERIAL EQUIPO',
 ];
 const PATRONES = {
   edificio: /edificio|sede|bloque/i,
   piso: /piso|nivel/i,
   oficina: /oficina|dependencia|area/i,
-  serial: /serial|inventario/i,
+  serial: /serial\s*(udes|inventario)|numero\s*de\s*inventario|n[ií]mero\s*de\s*inventario/i,
+  serialEquipo: /serial\s*del\s*equipo|serial\s*equipo|serial\s*de\s*f[aá]brica|service\s*tag/i,
   tipo: /tipo.*equipo|equipo/i,
   programada: /fecha.*programada|programad/i,
   ejecutada: /fecha.*ejecutada|ejecutad/i,
@@ -370,7 +372,7 @@ function aplicarEstados(hoja, filas, columnas) {
       // FECHA PROGRAMADA no se toca.
       [col.ejecutada, f.fecha], [col.tecnico, f.tecnico], [col.semestre, f.semestre],
       [col.duracion, f.horasTexto || f.horas], [col.seguimiento, ''],
-      [col.observaciones, f.observaciones],
+      [col.observaciones, f.observaciones], [col.serialEquipo, f.serialEquipo || ''],
     ];
     // Antes: 11 llamadas setValue por equipo. Ahora: 2 setValues (se salta
     // FECHA PROGRAMADA para no convertir una posible fórmula en texto).
@@ -463,12 +465,20 @@ function detectarColumnas(hoja, datos) {
   const en = function (clave, defecto) {
     return encontradas[clave] || (typeof cols[clave] === 'number' ? cols[clave] + 1 : defecto);
   };
+  // El serial del equipo es una columna opcional nueva: si no existe, se
+  // crea al final de la hoja sin dañar el cronograma existente.
+  let serialEquipo = encontradas.serialEquipo || (typeof cols.serialEquipo === 'number' ? cols.serialEquipo + 1 : 0);
+  if (!serialEquipo) {
+    serialEquipo = Math.max(hoja.getLastColumn() + 1, 13);
+    try { hoja.getRange(filaEnc, serialEquipo).setValue('SERIAL EQUIPO'); } catch (err) {}
+  }
   return {
     filaEncabezado: filaEnc,
     edificio: en('edificio', 1), piso: en('piso', 2), oficina: en('oficina', 3),
     serial: en('serial', 4), tipo: en('tipo', 5), programada: en('programada', 6),
     ejecutada: en('ejecutada', 7), tecnico: en('tecnico', 8), semestre: en('semestre', 9),
     duracion: en('duracion', 10), seguimiento: en('seguimiento', 11), observaciones: en('observaciones', 12),
+    serialEquipo: serialEquipo,
   };
 }
 
@@ -513,13 +523,15 @@ function doGet(e) {
         // Si el usuario quitó el color (blanco/sin estado) pero la fila tiene
         // datos de ejecución, la mandamos como PENDIENTE para que la app la
         // desmarque y no la cuente.
-        const teniaDatos = !!(fecha || horasTexto || observaciones || String(vals[i][col.tecnico - 1] || '').trim());
+        const serialEquipo = col.serialEquipo ? String(vals[i][col.serialEquipo - 1] || '') : '';
+        const teniaDatos = !!(fecha || horasTexto || observaciones || String(vals[i][col.tecnico - 1] || '').trim() || serialEquipo);
         if (!estado || estado === 'PENDIENTE') {
-          if (teniaDatos) filas.push({ serial: serial, estado: 'PENDIENTE', edificio: ed, piso: pi, oficina: of, tipo: String(vals[i][col.tipo - 1] || ''), fecha: fecha, tecnico: String(vals[i][col.tecnico - 1] || ''), semestre: String(vals[i][col.semestre - 1] || ''), horasTexto: horasTexto, observaciones: observaciones });
+          if (teniaDatos) filas.push({ serial: serial, serialEquipo: serialEquipo, estado: 'PENDIENTE', edificio: ed, piso: pi, oficina: of, tipo: String(vals[i][col.tipo - 1] || ''), fecha: fecha, tecnico: String(vals[i][col.tecnico - 1] || ''), semestre: String(vals[i][col.semestre - 1] || ''), horasTexto: horasTexto, observaciones: observaciones });
           continue;
         }
         filas.push({
           serial: serial,
+          serialEquipo: serialEquipo,
           estado: estado,
           edificio: ed,
           piso: pi,

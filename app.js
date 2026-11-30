@@ -9,7 +9,7 @@
   // Las claves cambian con cada versión: Android conserva localStorage al
   // actualizar la APK, así que los datos viejos quedan guardados pero la app
   // nueva arranca limpia y carga el equipos.json que viene dentro del paquete.
-  const APP_VERSION = '2026-11-20-v34';
+  const APP_VERSION = '2026-11-20-v36';
   const K = {
     data: 'prev_dataset_v4',
     progress: 'prev_progress_v4',
@@ -33,7 +33,7 @@
   const COLUMNAS_POR_DEFECTO = {
     edificio: 0, piso: 1, oficina: 2, serial: 3, tipo: 4, programada: 5,
     ejecutada: 6, tecnico: 7, semestre: 8, duracion: 9, seguimiento: 10,
-    observaciones: 11, headerRow: 0,
+    observaciones: 11, serialEquipo: 12, headerRow: 0,
   };
 
   const state = {
@@ -434,6 +434,7 @@
         <div class="row spread"><div class="serial-grande">${esc(serial)}</div>${chip(actual)}</div>
         <div class="small muted mt">${esc(item.tipo || 'Tipo no indicado')}</div>
         <div class="small"><b>En la hoja:</b> ${esc(item.oficina || '')} · ${esc(item.piso || '')} · ${esc(item.edificio || '')}</div>
+        <div class="small mt"><b>Serial del equipo:</b> <span class="mono">${esc(pr.serialEquipo || item.serialEquipo || '—')}</span></div>
         <div class="tiny muted mt">Programada: ${esc(item.programada || '—')} · Técnico: ${esc(item.tecnico || '—')} · Fila ${item.filaExcel || '—'}</div>
       </div>
       <div class="card"><h2>¿Qué encontraste?</h2>
@@ -441,6 +442,9 @@
           ${['OK', 'NOVEDAD', 'AUSENTE', 'ALTA'].map((e) => `<button class="estado-btn ${e} ${state.seleccion === e ? 'sel' : ''}" data-act="sel" data-estado="${e}">
             ${ESTADOS[e].label}<small>${ESTADOS[e].desc}</small></button>`).join('')}
         </div>
+        <label class="campo mt" for="serialEquipo">Serial del equipo (opcional)</label>
+        <input class="campo serial-opcional ${norm(pr.serialEquipo || item.serialEquipo || '') ? '' : 'vacio-ok'}" id="serialEquipo" value="${esc(pr.serialEquipo || item.serialEquipo || '')}" placeholder="Si no está el número de inventario, escribe el serial de fábrica">
+        <p class="tiny muted">Si no tienes el serial del equipo, puedes dejarlo vacío y continuar.</p>
         <div id="camposExtra" class="${extraVisible ? '' : 'hidden'}">
           <label class="campo" for="nota">${state.seleccion === 'NOVEDAD' ? '¿Qué novedad? (obligatorio)' : 'Observaciones (opcional)'}</label>
           <textarea class="campo" id="nota" placeholder="${state.seleccion === 'NOVEDAD' ? 'Ej. pantalla partida…' : 'Ej. se lo llevaron a otra dependencia'}">${esc(nota)}</textarea>
@@ -477,6 +481,8 @@
         .map((a) => `<option value="${esc(a.id)}" ${a.id === state.areaActual ? 'selected' : ''}>${esc(a.oficina || a.piso)} · ${esc(a.piso)}</option>`).join('')}</select>
       <label class="campo" for="altaTipo">Tipo de equipo</label>
       <select class="campo" id="altaTipo">${tipos.map((t) => `<option>${esc(t)}</option>`).join('')}<option>OTRO</option></select>
+      <label class="campo" for="altaSerialEquipo">Serial del equipo (opcional)</label>
+      <input class="campo" id="altaSerialEquipo" placeholder="Serial de fábrica / service tag">
       <label class="campo" for="altaNota">Observaciones (opcional)</label>
       <input class="campo" id="altaNota" placeholder="Ej. equipo nuevo / reasignado desde Rectoría">
       <label class="campo" for="horasTxt">Tiempo ejecutado</label>
@@ -609,6 +615,7 @@
     let nota = $('#nota')?.value || '';
     if (estado === 'NOVEDAD' && !norm(nota)) { toast('Escribe cuál es la novedad'); return; }
     const { horas, horasTexto: ht } = leerHoras();
+    const serialEquipo = norm($('#serialEquipo')?.value || '');
     const extra = {};
 
     if (estado === 'ALTA') {
@@ -634,7 +641,8 @@
       });
       await fotoGuardar(serial, dataUrl);
     }
-    setEstado(serial, { estado, novedad: observacionFinal(estado, nota, item), horas, horasTexto: ht, extra });
+    if (serialEquipo) item.serialEquipo = serialEquipo;
+    setEstado(serial, { estado, novedad: observacionFinal(estado, nota, item), horas, horasTexto: ht, serialEquipo, extra });
     vibrar(120);
     state.seleccion = null; state.seleccionSerial = null;
     if (norm(state.config.url)) {
@@ -659,23 +667,24 @@
     if (!area) { toast('Elige una dependencia'); return; }
     const tipo = $('#altaTipo')?.value || 'OTRO';
     const { horas, horasTexto: ht } = leerHoras();
+    const serialEquipo = norm($('#altaSerialEquipo')?.value || '');
     const nota = $('#altaNota')?.value || `Equipo nuevo / ubicado en ${areaNombre(areaId)}`;
     const j = jornada();
     if (!state.data.catalogo.some((e) => e.serial === serial)) {
-      state.data.catalogo.push({ serial, areaId, edificio: area.edificio, piso: area.piso, oficina: area.oficina, tipo, serialValido: /^\d+$/.test(serial) });
+      state.data.catalogo.push({ serial, areaId, edificio: area.edificio, piso: area.piso, oficina: area.oficina, tipo, serialValido: /^\d+$/.test(serial), serialEquipo });
     }
     let item = j.items.find((i) => i.serial === serial);
     if (!item) {
-      item = { serial, areaId, edificio: area.edificio, piso: area.piso, oficina: area.oficina, tipo,
+      item = { serial, serialEquipo, areaId, edificio: area.edificio, piso: area.piso, oficina: area.oficina, tipo,
         estado: 'ALTA', novedad: nota, programada: '', tecnico: state.config.tecnico || j.tecnico || '',
         duracion: ht, filaExcel: null, serialValido: /^\d+$/.test(serial) };
     } else {
       item.areaId = areaId; item.edificio = area.edificio; item.piso = area.piso; item.oficina = area.oficina;
-      item.tipo = tipo;
+      item.tipo = tipo; if (serialEquipo) item.serialEquipo = serialEquipo;
     }
     insertarItemEnArea(item, areaId); // va donde está su área, no al final
     state.areaActual = areaId;
-    setEstado(serial, { estado: 'ALTA', novedad: nota, horas, horasTexto: ht });
+    setEstado(serial, { estado: 'ALTA', novedad: nota, horas, horasTexto: ht, serialEquipo });
     guardarDataset(); vibrar(120);
     if (norm(state.config.url)) {
       toast('Agregado en azul · enviando…');
@@ -947,7 +956,9 @@
     if (fila < 0) return map;
     const patrones = {
       edificio: /edificio|sede|bloque/i, piso: /piso|nivel/i, oficina: /oficina|dependencia|area/i,
-      serial: /serial|inventario/i, tipo: /tipo.*equipo|equipo/i, programada: /fecha.*programada|programad/i,
+      serial: /serial\s*(udes|inventario)|numero\s*de\s*inventario|n[ií]mero\s*de\s*inventario/i,
+      serialEquipo: /serial\s*del\s*equipo|serial\s*equipo|serial\s*de\s*f[aá]brica|service\s*tag/i,
+      tipo: /tipo.*equipo|equipo/i, programada: /fecha.*programada|programad/i,
       ejecutada: /fecha.*ejecutada|ejecutad/i, tecnico: /tecnico|técnico/i, semestre: /semestre/i,
       duracion: /tiempo|duracion|duración/i, seguimiento: /seguimiento/i, observaciones: /observacion|observación|novedad/i,
     };
@@ -956,7 +967,7 @@
       const h = val(fila, c);
       if (!h) continue;
       for (const [k, re] of Object.entries(patrones)) {
-        if (re.test(h) && map[k] === COLUMNAS_POR_DEFECTO[k]) map[k] = c;
+        if (re.test(h) && (k === 'serialEquipo' || map[k] === COLUMNAS_POR_DEFECTO[k])) map[k] = c;
       }
     }
     return map;
@@ -982,6 +993,7 @@
     for (let r = col.headerRow + 1; r <= ref.e.r; r++) {
       const edificio = val(r, col.edificio), piso = val(r, col.piso), oficina = val(r, col.oficina);
       const serial = val(r, col.serial), tipo = val(r, col.tipo);
+      const serialEquipo = col.serialEquipo >= 0 ? val(r, col.serialEquipo) : '';
       if (!serial && !tipo && !oficina) continue;
       const valido = /^\d{9,16}$/.test(serial);
       if (!valido) {
@@ -1007,8 +1019,9 @@
       else if (color === 'FF0000' || color === 'FF3300' || /no se encuentra/i.test(obs)) estado = 'AUSENTE';
       else if (color === 'FFC000' || color === 'ED7D31' || (obs && !/^sin novedad/i.test(obs))) estado = 'NOVEDAD';
       else if (color === '92D050' || color === '70AD47') estado = 'OK';
-      if (!cat[s]) cat[s] = { serial: s, areaId, edificio, piso, oficina, tipo, serialValido: valido };
-      items.push({ serial: s, areaId, edificio, piso, oficina, tipo, estado,
+      if (!cat[s]) cat[s] = { serial: s, serialEquipo, areaId, edificio, piso, oficina, tipo, serialValido: valido };
+      else if (serialEquipo && !cat[s].serialEquipo) cat[s].serialEquipo = serialEquipo;
+      items.push({ serial: s, serialEquipo, areaId, edificio, piso, oficina, tipo, estado,
         novedad: estado === 'NOVEDAD' ? obs : '', programada: val(r, col.programada).slice(0, 10),
         ejecutada: val(r, col.ejecutada).slice(0, 10), tecnico: val(r, col.tecnico),
         semestre: val(r, col.semestre), duracion: val(r, col.duracion), filaExcel: r + 1, serialValido: valido });
@@ -1048,7 +1061,7 @@
       // El cronograma original tiene columnas completas unidas (A2:A265, G2:G21, K2:K21…).
       // Para poder escribir fecha/observaciones por equipo hay que separar esas celdas.
       const escribir = [col.edificio, col.piso, col.oficina, col.serial, col.tipo, col.ejecutada,
-        col.tecnico, col.semestre, col.duracion, col.observaciones];
+        col.tecnico, col.semestre, col.duracion, col.observaciones, col.serialEquipo];
       for (const ref of [...(ws.model.merges || [])]) {
         try {
           const r = XLSX.utils.decode_range(ref);
@@ -1057,9 +1070,14 @@
       }
 
       const encabezados = ['EDIFICIO', 'PISO', 'OFICINA', 'SERIAL UDES', 'TIPO EQUIPO', 'FECHA PROGRAMADA',
-        'FECHA EJECUTADA', 'TÉCNICO', 'SEMESTRE', 'TIEMPO EJECUCIÓN', 'FECHA SEGUIMIENTO', 'OBSERVACIONES'];
+        'FECHA EJECUTADA', 'TÉCNICO', 'SEMESTRE', 'TIEMPO EJECUCIÓN', 'FECHA SEGUIMIENTO', 'OBSERVACIONES', 'SERIAL EQUIPO'];
+      // Si no hay columna "Serial del equipo", la creamos al final del Excel.
+      if (col.serialEquipo == null || col.serialEquipo < 0) {
+        col.serialEquipo = Math.max(col.observaciones + 1, encabezados.length - 1);
+      }
       encabezados.forEach((t, i) => {
-        if (!ws.getRow(col.headerRow + 1).getCell(i + 1).value) ws.getRow(col.headerRow + 1).getCell(i + 1).value = t;
+        const c = i === 12 ? col.serialEquipo : i;
+        if (!ws.getRow(col.headerRow + 1).getCell(c + 1).value) ws.getRow(col.headerRow + 1).getCell(c + 1).value = t;
       });
 
       let registrados = 0;
@@ -1080,6 +1098,7 @@
         fila.getCell(col.duracion + 1).value = pr.horasTexto || horasTexto(pr.horas || 1);
         fila.getCell(col.seguimiento + 1).value = null;
         fila.getCell(col.observaciones + 1).value = pr.novedad || observacionFinal(est, '', it);
+        fila.getCell(col.serialEquipo + 1).value = pr.serialEquipo || it.serialEquipo || '';
         const c = fila.getCell(col.serial + 1);
         // ExcelJS comparte el objeto de estilo entre celdas cargadas del XLSX;
         // sin esta copia, el último color sobrescribe todos los anteriores.
@@ -1150,7 +1169,7 @@
     // El color verde del Excel original NO significa que el equipo fue ejecutado.
     const est = soloRegistrados ? (pr?.registrado ? pr.estado : 'PENDIENTE')
       : (pr?.estado || i.estado || 'PENDIENTE');
-    return { serial: i.serial, estado: est, edificio: i.edificio, piso: i.piso, oficina: i.oficina,
+    return { serial: i.serial, serialEquipo: norm(pr?.serialEquipo || i.serialEquipo || ''), estado: est, edificio: i.edificio, piso: i.piso, oficina: i.oficina,
       tipo: i.tipo, programada: i.programada || '', semestre: i.semestre || j.semestre || '',
       fecha: est === 'PENDIENTE' ? '' : (pr?.fecha || hoy()),
       tecnico: pr?.tecnico || state.config.tecnico || j.tecnico || '',
@@ -1187,7 +1206,7 @@
 
   /** Huella de una fila leída del Sheet: detecta cambios aunque la fecha sea igual. */
   function firmaFilaSheet(f) {
-    return [f.estado, norm(f.fecha), norm(f.horasTexto), norm(f.observaciones)].join('~');
+    return [f.estado, norm(f.fecha), norm(f.horasTexto), norm(f.observaciones), norm(f.serialEquipo)].join('~');
   }
 
   /** Guardamos la huella POR SERIAL para reenviar solo lo que cambió. */
@@ -1408,12 +1427,12 @@
         const area = areaPorFila(f);
         if (!area) return;
         const areaId = area.id;
-        item = { serial: f.serial, areaId, edificio: f.edificio || area.edificio || '',
+        item = { serial: f.serial, serialEquipo: norm(f.serialEquipo), areaId, edificio: f.edificio || area.edificio || '',
           piso: f.piso || area.piso || '', oficina: f.oficina || area.oficina || '',
           tipo: f.tipo || 'OTRO', programada: '', tecnico: f.tecnico || '',
           duracion: f.horasTexto || '', filaExcel: null, serialValido: true };
         if (!state.data.catalogo.some((c) => c.serial === f.serial)) {
-          state.data.catalogo.push({ serial: f.serial, areaId, edificio: item.edificio,
+          state.data.catalogo.push({ serial: f.serial, serialEquipo: norm(f.serialEquipo), areaId, edificio: item.edificio,
             piso: item.piso, oficina: item.oficina, tipo: item.tipo, serialValido: true });
         }
         insertarItemEnArea(item, areaId);
@@ -1427,6 +1446,8 @@
       const tieneDatos = !!(norm(f.fecha) || norm(f.observaciones) || norm(f.horasTexto));
       if (!nuevo && !tieneDatos && !cambiaEstado) return; // mismo color que ya tenemos
       const h = horasDeTexto(f.horasTexto);
+      const serialEquipo = norm(f.serialEquipo) || norm(pr?.serialEquipo) || norm(item.serialEquipo);
+      if (serialEquipo) item.serialEquipo = serialEquipo;
       const novedad = norm(f.observaciones)
         || (cambiaEstado ? observacionFinal(f.estado, '', item) : (pr?.novedad || ''));
       state.progress[j.id][f.serial] = {
@@ -1436,9 +1457,10 @@
         horasTexto: norm(f.horasTexto) || (pr?.horasTexto || horasTexto(pr?.horas || 1)),
         fecha: norm(f.fecha) || (pr?.fecha || hoy() + ' ' + hora().slice(11)),
         tecnico: f.tecnico || pr?.tecnico || state.config.tecnico || j.tecnico || '',
+        serialEquipo: serialEquipo,
         registrado: true,
         // El Sheet ya tiene este contenido: no lo reenviamos de vuelta.
-        sheetFirma: firmaFilaSheet({ estado: f.estado, fecha: norm(f.fecha) || (pr?.fecha || hoy() + ' ' + hora().slice(11)), horasTexto: norm(f.horasTexto) || (pr?.horasTexto || horasTexto(pr?.horas || 1)), observaciones: novedad }),
+        sheetFirma: firmaFilaSheet({ estado: f.estado, fecha: norm(f.fecha) || (pr?.fecha || hoy() + ' ' + hora().slice(11)), horasTexto: norm(f.horasTexto) || (pr?.horasTexto || horasTexto(pr?.horas || 1)), observaciones: novedad, serialEquipo: serialEquipo }),
       };
       item.estado = f.estado;
       item.novedad = novedad;
@@ -1640,6 +1662,7 @@
   });
 
   view.addEventListener('input', (e) => {
+    if (e.target.id === 'serialEquipo') e.target.classList.toggle('vacio-ok', !norm(e.target.value));
     if (e.target.id === 'camZoom') cambiarZoomCamara(e.target.value);
     if (e.target.dataset.act === 'filtro-txt') {
       state.filtroTexto = e.target.value;

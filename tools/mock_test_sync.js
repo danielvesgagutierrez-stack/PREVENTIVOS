@@ -76,8 +76,8 @@
     this.merges.forEach((m) => { if (m.r0 >= fila) { m.r0 += n; m.r1 += n; } });
   };
 
-  const cab = ['EDIFICIO', 'PISO', 'OFICINA', 'SERIAL UDES', 'TIPO EQUIPO', 'FECHA PROGRAMADA', 'FECHA EJECUTADA', 'TÉCNICO', 'SEMESTRE', 'TIEMPO EJECUCIÓN', 'FECHA SEGUIMIENTO', 'OBSERVACIONES'];
-  const fila = (a, serial) => [a, '', a === 'A1' ? 'Of1' : 'Of2', serial, 'PC', '2026-09-15', '', '', 'B', '', '', ''];
+  const cab = ['EDIFICIO', 'PISO', 'OFICINA', 'SERIAL UDES', 'TIPO EQUIPO', 'FECHA PROGRAMADA', 'FECHA EJECUTADA', 'TÉCNICO', 'SEMESTRE', 'TIEMPO EJECUCIÓN', 'FECHA SEGUIMIENTO', 'OBSERVACIONES', 'SERIAL EQUIPO'];
+  const fila = (a, serial) => [a, '', a === 'A1' ? 'Of1' : 'Of2', serial, 'PC', '2026-09-15', '', '', 'B', '', '', '', ''];
   const hoja = new Sheet('2026-B', [cab, fila('A1', '11111111'), fila('A1', '22222222'), fila('A2', '33333333'), fila('A2', '44444444')], [[2, 1, 3, 1], [4, 1, 5, 1], [2, 2, 3, 2], [2, 3, 3, 3]]);
   const props = { SHEET_ID: 'IDDEPRUEBA1234', DIAG: '' };
   window.SpreadsheetApp = {
@@ -98,10 +98,11 @@
     ok('sync vacío no escribe', r.ok && r.escritas === 0 && setValueCount === 0 && setValuesCalls === 0 && getMergedCalls === 0,
       JSON.stringify({ setValueCount, setValuesCalls, getMergedCalls }));
 
-    r = post(Object.assign({}, base, { filas: [{ serial: '11111111', estado: 'OK', edificio: 'A1', piso: '', oficina: 'Of1', tipo: 'PC', fecha: '2026-11-20 10:00', tecnico: 'DANIEL', semestre: 'B', horasTexto: 'una hora', observaciones: 'sin novedades', seguimiento: '' }] }));
+    r = post(Object.assign({}, base, { filas: [{ serial: '11111111', serialEquipo: 'SN-A1', estado: 'OK', edificio: 'A1', piso: '', oficina: 'Of1', tipo: 'PC', fecha: '2026-11-20 10:00', tecnico: 'DANIEL', semestre: 'B', horasTexto: 'una hora', observaciones: 'sin novedades', seguimiento: '' }] }));
     ok('existente escrito', r.ok && r.escritas === 1, JSON.stringify(r));
     ok('serial con color correcto', hoja.bg[1][3].toLowerCase() === '#92d050', hoja.bg[1][3]);
     ok('serial en negro', hoja.font[1][3].toLowerCase() === '#000000', hoja.font[1][3]);
+    ok('serial equipo guardado', hoja.vals[1][12] === 'SN-A1', String(hoja.vals[1][12]));
     ok('FECHA PROGRAMADA intacta', hoja.vals[1][5] === '2026-09-15', String(hoja.vals[1][5]));
     ok('FECHA SEGUIMIENTO vacía', hoja.vals[1][10] === '', String(hoja.vals[1][10]));
     ok('combinaciones separadas solo en la fila escrita',
@@ -112,7 +113,7 @@
       JSON.stringify({ setValuesCalls, setValueCount, getMergedCalls }));
 
     setValueCount = 0; setValuesCalls = 0; getMergedCalls = 0;
-    const alta = { serial: '99999999', estado: 'ALTA', edificio: 'A1', piso: '', oficina: 'Of1', tipo: 'PC', fecha: '2026-11-20 11:00', tecnico: 'DANIEL', semestre: 'B', horasTexto: 'una hora', observaciones: 'nuevo', seguimiento: '' };
+    const alta = { serial: '99999999', serialEquipo: 'SN-NUEVO', estado: 'ALTA', edificio: 'A1', piso: '', oficina: 'Of1', tipo: 'PC', fecha: '2026-11-20 11:00', tecnico: 'DANIEL', semestre: 'B', horasTexto: 'una hora', observaciones: 'nuevo', seguimiento: '' };
     r = post(Object.assign({}, base, { filas: [alta] }));
     ok('alta insertada', r.ok && inserts === 1 && hoja.vals[3][3] === '99999999', JSON.stringify({ r, inserts, row4: hoja.vals[3] }));
     ok('alta en su área (no al final)', hoja.vals[4][3] === '33333333', String(hoja.vals[4][3]));
