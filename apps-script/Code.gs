@@ -17,7 +17,7 @@
  * 4) Pega la URL en Datos en la app (clave: udes2026).
  */
 const TOKEN = 'udes2026';
-const VERSION = '2026-11-20k'; // se muestra en Datos para confirmar que está desplegado
+const VERSION = '2026-12-02a'; // se muestra en Datos para confirmar que está desplegado
 let diagEscritura = { fallos: [] }; // se guarda en doPost y se lee desde la app
 const FONDOS = {
   OK: '#92D050',
@@ -218,9 +218,9 @@ function cargarCronograma(ss, data) {
     combinaciones: (data.merges || []).length, estadosAplicados: aplicadas };
 }
 
-/** Clave de área sin acentos para comparar Excel y Sheet aunque difieran en tildes. */
+/** Clave de área sin acentos ni espacios repetidos para comparar Excel y Sheet. */
 function normZona(valor) {
-  return String(valor || '').trim().toUpperCase()
+  return String(valor || '').replace(/\s+/g, ' ').trim().toUpperCase()
     .replace(/[ÁÀÄÅ]/g, 'A').replace(/[ÉÈË]/g, 'E').replace(/[ÍÌÏ]/g, 'I')
     .replace(/[ÓÒÖ]/g, 'O').replace(/[ÚÙÜ]/g, 'U').replace(/Ñ/g, 'N');
 }
@@ -261,7 +261,7 @@ function aplicarEstados(hoja, filas, columnas) {
   const desmarcar = (filas || []).filter(function (f) { return f.estado === 'PENDIENTE' && f.serial; });
   // Nada de registros = nada de cambios. Así el formato original se mantiene
   // intacto mientras se entra/sale de la app o corre el auto-sync.
-  diagEscritura = { filas: registrados.length, existentes: 0, nuevos: 0, fallos: [] };
+  diagEscritura = { filas: registrados.length, existentes: 0, nuevos: 0, areaFallback: 0, fallos: [] };
   if (!registrados.length && !desmarcar.length) return 0;
 
   const col = detectarColumnas(hoja, columnas);
@@ -279,7 +279,7 @@ function aplicarEstados(hoja, filas, columnas) {
     const ultima = Math.max(hoja.getLastRow(), filaEnc);
     const n = Math.max(ultima - filaEnc, 0);
     const todo = n ? hoja.getRange(filaEnc + 1, 1, n, ancho).getValues() : [];
-    const porSerial = {}, ultimaZona = {}, vacias = {};
+    const porSerial = {}, ultimaZona = {}, vacias = {}, zonas = {};
     let ed = '', pi = '', of = '';
     for (let i = 0; i < n; i++) {
       const fila = filaEnc + 1 + i;
@@ -290,8 +290,15 @@ function aplicarEstados(hoja, filas, columnas) {
       if (vP) pi = vP;
       if (vO) of = vO;
       const zona = [ed, pi, of].join('|');
-      if (zona.replace(/\|/g, '')) ultimaZona[zona] = fila;
-      const k = String(todo[i][col.serial - 1] || '').replace(/\D/g, '');
+      const serialTexto = String(todo[i][col.serial - 1] || '').trim();
+      const k = serialTexto.replace(/\D/g, '');
+      // Solo las filas con equipo real marcan el final del área. Así una fila
+      // vacía o un borde combinado no empuja las altas más abajo de lo debido.
+      if (serialTexto && zona.replace(/\|/g, '')) {
+        ultimaZona[zona] = fila;
+        if (zonas[zona]) zonas[zona].ultima = fila;
+        else zonas[zona] = { ed: ed, pi: pi, of: of, ultima: fila, zona: zona };
+      }
       if (k) porSerial[k] = fila;
       else if (todo[i].every(function (v) { return !String(v || '').trim(); })) {
         // Fila que un sync anterior dejó en blanco: se reutiliza en vez de
@@ -300,14 +307,46 @@ function aplicarEstados(hoja, filas, columnas) {
         vacias[zona].push(fila);
       }
     }
-    return { porSerial: porSerial, ultimaZona: ultimaZona, vacias: vacias, ultima: ultima };
+    return { porSerial: porSerial, ultimaZona: ultimaZona, vacias: vacias,
+      zonas: Object.keys(zonas).map(function (k) { return zonas[k]; }), ultima: ultima };
   }
   const zonaDe = function (f) {
     return [f.edificio, f.piso, f.oficina].map(normZona).join('|');
   };
   const claveSerial = function (v) { return String(v || '').replace(/\D/g, ''); };
+
+  /**
+   * Busca la última fila real del área. Primero exige coincidencia exacta;
+   * si la app trae vacío edificio, piso u oficina, acepta una coincidencia
+   * única usando solo los campos que sí trae. Si hay duda, devuelve 0 y el
+   * alta se va al final, pero nunca a un área equivocada.
+   */
+  function buscarBase(m, f) {
+    const ed = normZona(f.edificio), pi = normZona(f.piso), of = normZona(f.oficina);
+    const exacta = [ed, pi, of].join('|');
+    if (m.ultimaZona[exacta]) return m.ultimaZona[exacta];
+    const valores = { ed: ed, pi: pi, of: of };
+    const claves = ['ed', 'pi', 'of'];
+    const vacios = claves.filter(function (k) { return !valores[k]; });
+    const combinaciones = [claves];
+    if (vacios.length === 1) {
+      combinaciones.push(claves.filter(function (k) { return k !== vacios[0]; }));
+    } else if (vacios.length === 2) {
+      combinaciones.push(claves.filter(function (k) { return vacios.indexOf(k) < 0; }));
+    }
+    for (let c = 0; c < combinaciones.length; c++) {
+      const campos = combinaciones[c];
+      if (!campos.length || campos.some(function (k) { return !valores[k]; })) continue;
+      const candidatas = (m.zonas || []).filter(function (z) {
+        return campos.every(function (k) { return z[k] === valores[k]; });
+      });
+      if (candidatas.length === 1) return candidatas[0].ultima;
+    }
+    return 0;
+  }
   const COLS_ESCRITAS = [col.edificio, col.piso, col.oficina, col.serial, col.tipo,
-    col.ejecutada, col.tecnico, col.semestre, col.duracion, col.seguimiento, col.observaciones];
+    col.ejecutada, col.tecnico, col.semestre, col.duracion, col.seguimiento, col.observaciones,
+    col.serialEquipo];
 
   /**
    * breakApart() solo funciona si el rango cubre la combinación COMPLETA.
@@ -437,10 +476,12 @@ function aplicarEstados(hoja, filas, columnas) {
     const zona = zonaDe(f);
     const libre = (m.vacias[zona] || [])[0];
     if (libre) { escribir(f, libre); return; }
-    const base = m.ultimaZona[zona] || m.ultima;
-    hoja.insertRowsAfter(base, 1);
+    const base = buscarBase(m, f);
+    if (!base) diagEscritura.areaFallback++;
+    const destino = base || m.ultima;
+    hoja.insertRowsAfter(destino, 1);
     mergesCache = null; // las combinaciones se corrieron con la fila nueva
-    escribir(f, base + 1);
+    escribir(f, destino + 1);
   });
 
   return registrados.length + desmarcar.length;
@@ -525,8 +566,9 @@ function doGet(e) {
         // desmarque y no la cuente.
         const serialEquipo = col.serialEquipo ? String(vals[i][col.serialEquipo - 1] || '') : '';
         const teniaDatos = !!(fecha || horasTexto || observaciones || String(vals[i][col.tecnico - 1] || '').trim() || serialEquipo);
+        const filaSheet = col.filaEncabezado + 1 + i;
         if (!estado || estado === 'PENDIENTE') {
-          if (teniaDatos) filas.push({ serial: serial, serialEquipo: serialEquipo, estado: 'PENDIENTE', edificio: ed, piso: pi, oficina: of, tipo: String(vals[i][col.tipo - 1] || ''), fecha: fecha, tecnico: String(vals[i][col.tecnico - 1] || ''), semestre: String(vals[i][col.semestre - 1] || ''), horasTexto: horasTexto, observaciones: observaciones });
+          if (teniaDatos) filas.push({ serial: serial, serialEquipo: serialEquipo, estado: 'PENDIENTE', edificio: ed, piso: pi, oficina: of, fila: filaSheet, tipo: String(vals[i][col.tipo - 1] || ''), fecha: fecha, tecnico: String(vals[i][col.tecnico - 1] || ''), semestre: String(vals[i][col.semestre - 1] || ''), horasTexto: horasTexto, observaciones: observaciones });
           continue;
         }
         filas.push({
@@ -536,6 +578,7 @@ function doGet(e) {
           edificio: ed,
           piso: pi,
           oficina: of,
+          fila: filaSheet,
           tipo: String(vals[i][col.tipo - 1] || ''),
           fecha: fecha,
           tecnico: String(vals[i][col.tecnico - 1] || ''),

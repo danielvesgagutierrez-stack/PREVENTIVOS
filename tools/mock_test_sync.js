@@ -77,8 +77,17 @@
   };
 
   const cab = ['EDIFICIO', 'PISO', 'OFICINA', 'SERIAL UDES', 'TIPO EQUIPO', 'FECHA PROGRAMADA', 'FECHA EJECUTADA', 'TÉCNICO', 'SEMESTRE', 'TIEMPO EJECUCIÓN', 'FECHA SEGUIMIENTO', 'OBSERVACIONES', 'SERIAL EQUIPO'];
-  const fila = (a, serial) => [a, '', a === 'A1' ? 'Of1' : 'Of2', serial, 'PC', '2026-09-15', '', '', 'B', '', '', '', ''];
-  const hoja = new Sheet('2026-B', [cab, fila('A1', '11111111'), fila('A1', '22222222'), fila('A2', '33333333'), fila('A2', '44444444')], [[2, 1, 3, 1], [4, 1, 5, 1], [2, 2, 3, 2], [2, 3, 3, 3]]);
+  const filaZona = (ed, pi, of, serial) => [ed, pi, of, serial, 'PC', '2026-09-15', '', '', 'B', '', '', '', ''];
+  const hoja = new Sheet('2026-B', [
+    cab,
+    filaZona('A1', '', 'Of1', '11111111'),
+    filaZona('A1', '', 'Of1', '22222222'),
+    // Este nombre trae espacios dobles en el Sheet, como dos áreas reales del
+    // cronograma. La app lo normaliza a un solo espacio al enviarlo.
+    filaZona('A2', '', 'Of  2', '33333333'),
+    filaZona('A2', '', 'Of  2', '44444444'),
+    filaZona('B1', '', 'Of3', '55555555'),
+  ], [[2, 1, 3, 1], [4, 1, 5, 1], [2, 2, 3, 2], [4, 2, 5, 2], [2, 3, 3, 3], [4, 3, 5, 3]]);
   const props = { SHEET_ID: 'IDDEPRUEBA1234', DIAG: '' };
   window.SpreadsheetApp = {
     getActiveSpreadsheet: () => ({ getId: () => props.SHEET_ID, getSheets: () => [hoja], getSheetByName: (n) => n === hoja.nombre ? hoja : null }),
@@ -91,7 +100,7 @@
   fetch('apps-script/Code.gs?cb=' + Date.now()).then((r) => r.text()).then((code) => {
     new Function(code + ';window.__api={doPost,doGet,escribirEstados,cargarCronograma};')();
     const post = (obj) => JSON.parse(window.__api.doPost({ postData: { contents: JSON.stringify(obj) } }).toString());
-    const base = { token: 'udes2026', hoja: '2026-B', jornada: '2026-B', modo: 'total', total: 4, fecha: '2026-11-20 10:00' };
+    const base = { token: 'udes2026', hoja: '2026-B', jornada: '2026-B', modo: 'total', total: 5, fecha: '2026-11-20 10:00' };
 
     setValueCount = 0; setValuesCalls = 0; getMergedCalls = 0;
     let r = post(Object.assign({}, base, { filas: [] }));
@@ -128,13 +137,23 @@
     ok('pull trae registrados y cambios de solo color',
       pull.ok && pull.filas.length === 3 && soloColor && soloColor.estado === 'ALTA' &&
       !soloColor.fecha && !soloColor.horasTexto && !soloColor.observaciones &&
-      soloColor.edificio === 'A1' && soloColor.oficina === 'Of1',
-      JSON.stringify(pull.filas.map((f) => [f.serial, f.estado, f.edificio, f.oficina])));
+      soloColor.edificio === 'A1' && soloColor.oficina === 'Of1' && soloColor.fila === 3,
+      JSON.stringify(pull.filas.map((f) => [f.serial, f.estado, f.edificio, f.oficina, f.fila])));
 
     hoja.bg[1][3] = '#ffffff';
     const pull2 = JSON.parse(window.__api.doGet({ parameter: { token: 'udes2026', hoja: '2026-B', callback: '__prevPull' } }).toString().replace(/^__prevPull\(|\);$/g, ''));
     const sinColor = pull2.filas.find((f) => f.serial === '11111111');
     ok('color quitado llega como pendiente', pull2.ok && sinColor && sinColor.estado === 'PENDIENTE', JSON.stringify(sinColor));
+
+    // El nombre del área que llega desde la app tiene un solo espacio, pero en
+    // el Sheet está con dos. Antes eso hacía que el alta terminara al final.
+    const altaEspacios = { serial: '88888888', serialEquipo: 'SN-ESP', estado: 'ALTA',
+      edificio: 'A2', piso: '', oficina: 'Of 2', tipo: 'PC', fecha: '2026-11-20 12:00',
+      tecnico: 'DANIEL', semestre: 'B', horasTexto: 'una hora', observaciones: 'nuevo', seguimiento: '' };
+    r = post(Object.assign({}, base, { filas: [altaEspacios] }));
+    ok('alta en área con espacios dobles no se va al final',
+      r.ok && inserts === 2 && hoja.vals[6][3] === '88888888' && hoja.vals[7][3] === '55555555',
+      JSON.stringify({ r, inserts, filas: hoja.vals.map((f) => f[3]) }));
 
     const mal = post(Object.assign({}, base, { hoja: 'Preventivo B 2026', filas: [alta] }));
     ok('hoja inexistente no crea hoja', mal.ok === false && /No existe la hoja/.test(mal.error || ''), JSON.stringify(mal));

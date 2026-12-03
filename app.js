@@ -9,7 +9,7 @@
   // Las claves cambian con cada versión: Android conserva localStorage al
   // actualizar la APK, así que los datos viejos quedan guardados pero la app
   // nueva arranca limpia y carga el equipos.json que viene dentro del paquete.
-  const APP_VERSION = '2026-11-20-v36';
+  const APP_VERSION = '2026-12-03-v39';
   const K = {
     data: 'prev_dataset_v4',
     progress: 'prev_progress_v4',
@@ -157,7 +157,11 @@
   }
   function items() { return jornada()?.items || []; }
   function areas() { return state.data?.areas || []; }
-  function columnas() { return state.data?.columnas || COLUMNAS_POR_DEFECTO; }
+  function columnas() {
+    // Los cronogramas viejos no traen serialEquipo: se completa con el valor
+    // por defecto para no escribir en una columna indefinida.
+    return { ...COLUMNAS_POR_DEFECTO, ...(state.data?.columnas || {}) };
+  }
   function progreso(jid, serial) { return state.progress[jid]?.[serial] || null; }
   // Solo cuenta lo registrado de verdad (Guardar y seguir / cambio traído del Sheet).
   // Los colores que vienen en el Excel son el cronograma, no un registro real.
@@ -567,7 +571,7 @@
     const j = jornada(); if (!j) return;
     const viejo = j.items.findIndex((i) => i.serial === item.serial);
     if (viejo >= 0) j.items.splice(viejo, 1);
-    const norm = (v) => String(v || '').trim().toUpperCase()
+    const norm = (v) => String(v || '').replace(/\s+/g, ' ').trim().toUpperCase()
       .replace(/[ÁÀÄÅ]/g, 'A').replace(/[ÉÈË]/g, 'E').replace(/[ÍÌÏ]/g, 'I')
       .replace(/[ÓÒÖ]/g, 'O').replace(/[ÚÙÜ]/g, 'U').replace(/Ñ/g, 'N');
     const esMisma = (i) => i.areaId === areaId || (
@@ -1058,35 +1062,88 @@
       let ws = wb.getWorksheet(nombreHoja());
       if (!ws) ws = wb.addWorksheet(nombreHoja());
 
-      // El cronograma original tiene columnas completas unidas (A2:A265, G2:G21, K2:K21…).
-      // Para poder escribir fecha/observaciones por equipo hay que separar esas celdas.
-      const escribir = [col.edificio, col.piso, col.oficina, col.serial, col.tipo, col.ejecutada,
-        col.tecnico, col.semestre, col.duracion, col.observaciones, col.serialEquipo];
-      for (const ref of [...(ws.model.merges || [])]) {
-        try {
-          const r = XLSX.utils.decode_range(ref);
-          if (escribir.some((c) => c >= r.s.c && c <= r.e.c)) ws.unMergeCells(ref);
-        } catch (_) {}
-      }
-
-      const encabezados = ['EDIFICIO', 'PISO', 'OFICINA', 'SERIAL UDES', 'TIPO EQUIPO', 'FECHA PROGRAMADA',
-        'FECHA EJECUTADA', 'TÉCNICO', 'SEMESTRE', 'TIEMPO EJECUCIÓN', 'FECHA SEGUIMIENTO', 'OBSERVACIONES', 'SERIAL EQUIPO'];
+      const headerRow = col.headerRow + 1;
       // Si no hay columna "Serial del equipo", la creamos al final del Excel.
       if (col.serialEquipo == null || col.serialEquipo < 0) {
-        col.serialEquipo = Math.max(col.observaciones + 1, encabezados.length - 1);
+        col.serialEquipo = Math.max(col.observaciones + 1, 12);
       }
+      const encabezados = ['EDIFICIO', 'PISO', 'OFICINA', 'SERIAL UDES', 'TIPO EQUIPO', 'FECHA PROGRAMADA',
+        'FECHA EJECUTADA', 'TÉCNICO', 'SEMESTRE', 'TIEMPO EJECUCIÓN', 'FECHA SEGUIMIENTO', 'OBSERVACIONES', 'SERIAL EQUIPO'];
+
+      // 1) Guardar los valores de las celdas combinadas ANTES de separarlas.
+      //    Si no, al insertar un alta las filas de abajo pierden su área/fecha.
+      const merges = [];
+      for (const ref of [...(ws.model.merges || [])]) {
+        try { merges.push({ ref, ...XLSX.utils.decode_range(ref) }); } catch (_) {}
+      }
+      const fechaProgramada = {};
+      for (const m of merges) {
+        if (m.s.c === m.e.c && m.s.c === col.programada) {
+          const master = ws.getRow(m.s.r + 1).getCell(m.s.c + 1);
+          const dato = { valor: master.value, estilo: { ...master.style } };
+          for (let r = m.s.r; r <= m.e.r; r++) fechaProgramada[r + 1] = dato;
+        }
+      }
+
+      // 2) Descombinar todas las columnas de la tabla. Sin combinaciones, insertar
+      //    una fila dentro de un área no descoloca las áreas ni las fechas de abajo.
+      const libres = new Set([col.edificio, col.piso, col.oficina, col.serial, col.tipo, col.programada,
+        col.ejecutada, col.tecnico, col.semestre, col.duracion, col.seguimiento, col.observaciones, col.serialEquipo]);
+      for (const m of merges) {
+        if ([...libres].some((c) => c >= m.s.c && c <= m.e.c)) {
+          try { ws.unMergeCells(m.ref); } catch (_) {}
+        }
+      }
+
+      // 3) Repetir edificio/piso/oficina en cada fila y restaurar la fecha
+      //    programada. Así el informe se puede filtrar y ninguna fila queda vacía.
+      const texto = (v) => String(v == null ? '' : (v.text != null ? v.text : v)).replace(/\s+/g, ' ').trim();
+      const ultima = Math.max(ws.rowCount, headerRow);
+      const areaFila = {};
+      let ed = '', pi = '', of = '';
+      for (let r = headerRow + 1; r <= ultima; r++) {
+        const row = ws.getRow(r);
+        const cel = (c) => row.getCell(c + 1);
+        const vE = texto(cel(col.edificio).value) || ed;
+        const vP = texto(cel(col.piso).value) || pi;
+        const vO = texto(cel(col.oficina).value) || of;
+        if (texto(cel(col.edificio).value) !== vE) cel(col.edificio).value = vE;
+        if (texto(cel(col.piso).value) !== vP) cel(col.piso).value = vP;
+        if (texto(cel(col.oficina).value) !== vO) cel(col.oficina).value = vO;
+        const vF = cel(col.programada).value;
+        const datoF = fechaProgramada[r];
+        if ((vF == null || texto(vF) === '') && datoF && datoF.valor != null) {
+          const cf = cel(col.programada);
+          // Copiar también el formato de fecha del bloque combinado: sin esto
+          // Excel mostraba la fecha como número (46289) en las filas de abajo.
+          cf.style = { ...datoF.estilo };
+          cf.value = datoF.valor;
+        }
+        ed = vE; pi = vP; of = vO;
+        areaFila[r] = [norm(vE), norm(vP), norm(vO)].join('|');
+      }
+
+      // 4) Encabezados (también cuando el informe se genera sin el archivo original).
       encabezados.forEach((t, i) => {
         const c = i === 12 ? col.serialEquipo : i;
-        if (!ws.getRow(col.headerRow + 1).getCell(c + 1).value) ws.getRow(col.headerRow + 1).getCell(c + 1).value = t;
+        const cell = ws.getRow(headerRow).getCell(c + 1);
+        if (!cell.value) cell.value = t;
       });
 
+      // 5) Fila real de cada serial y última fila con equipo de cada área.
+      const filaPorSerial = {};
+      const basePorArea = {};
+      const lastRow = Math.max(ws.rowCount, headerRow);
+      for (let r = headerRow + 1; r <= lastRow; r++) {
+        // La última fila del área puede no tener serial (bordes, "S S", notas),
+        // pero igual marca dónde termina el área para las altas.
+        if (areaFila[r]) basePorArea[areaFila[r]] = r;
+        const k = digitos(ws.getRow(r).getCell(col.serial + 1).value);
+        if (k) filaPorSerial[k] = r;
+      }
+
       let registrados = 0;
-      let filaNueva = ws.rowCount + 1; // equipos de alta no tenían fila en el Excel original
-      for (const it of items()) {
-        const pr = progreso(j.id, it.serial) || {};
-        const est = pr.registrado ? pr.estado : 'PENDIENTE';
-        if (est === 'PENDIENTE') continue;
-        const fila = ws.getRow(it.filaExcel || filaNueva++);
+      const escribirFila = (fila, it, pr, est) => {
         fila.getCell(col.edificio + 1).value = it.edificio;
         fila.getCell(col.piso + 1).value = it.piso;
         fila.getCell(col.oficina + 1).value = it.oficina;
@@ -1107,6 +1164,60 @@
         // Solo cambia el fondo; el número queda en negro y se respeta el resto de la fuente.
         c.font = { ...(c.font || {}), color: { argb: 'FF000000' } };
         registrados++;
+      };
+
+      // 6) Escribir los equipos que ya existen y agrupar los nuevos por área.
+      const grupos = new Map();
+      const usadas = {};
+      for (const it of items()) {
+        const pr = progreso(j.id, it.serial) || {};
+        const est = pr.registrado ? pr.estado : 'PENDIENTE';
+        if (est === 'PENDIENTE') continue;
+        const fila = filaPorSerial[digitos(it.serial)];
+        if (fila && !usadas[fila]) {
+          usadas[fila] = true;
+          escribirFila(ws.getRow(fila), it, pr, est);
+        } else {
+          const key = [norm(it.edificio), norm(it.piso), norm(it.oficina)].join('|');
+          if (!grupos.has(key)) grupos.set(key, { key, base: basePorArea[key] || 0, lista: [] });
+          grupos.get(key).lista.push({ it, pr, est });
+        }
+      }
+
+      // 7) Insertar cada grupo de altas justo después del último equipo de su área.
+      //    Se procesan las áreas de abajo hacia arriba y cada grupo se inserta de
+      //    una sola vez: así varias altas en la misma área conservan su orden y no
+      //    se corren las filas de las áreas siguientes.
+      const maxCol = Math.max(ws.columnCount || 0, 13, col.serialEquipo + 1);
+      const estiloDesde = (dst, srcRow) => {
+        const src = ws.getRow(srcRow);
+        for (let c = 1; c <= maxCol; c++) dst.getCell(c).style = { ...src.getCell(c).style };
+        dst.height = src.height;
+      };
+      const alFinalDelMedio = [];
+      const alFinal = [];
+      for (const g of grupos.values()) {
+        if (g.base > 0 && g.base < lastRow) alFinalDelMedio.push(g);
+        else alFinal.push(g);
+      }
+      alFinalDelMedio.sort((a, b) => b.base - a.base);
+      for (const g of alFinalDelMedio) {
+        // ExcelJS recibe las filas nuevas como argumentos separados, no como arreglo.
+        ws.spliceRows(g.base + 1, 0, ...g.lista.map(() => []));
+        g.lista.forEach((n, i) => {
+          const dst = ws.getRow(g.base + 1 + i);
+          estiloDesde(dst, g.base);
+          escribirFila(dst, n.it, n.pr, n.est);
+        });
+      }
+      // Sin área en el cronograma (o área final): se agregan al final, en orden.
+      let destino = Math.max(ws.rowCount, lastRow) + 1;
+      for (const g of alFinal) {
+        g.lista.forEach((n) => {
+          const dst = ws.getRow(destino++);
+          if (g.base > 0) estiloDesde(dst, g.base);
+          escribirFila(dst, n.it, n.pr, n.est);
+        });
       }
 
       if (wb.getWorksheet('RESUMEN')) wb.removeWorksheet('RESUMEN');
@@ -1256,7 +1367,7 @@
     const rows = (ws['!rows'] || []).slice(0, nFil).map((h) => h ? Math.round(h.hpx || ((h.hpt || 15) * 1.33)) : 0);
     while (cols.length < nCol) cols.push(0);
     while (rows.length < nFil) rows.push(0);
-    const col = state.data?.columnas || COLUMNAS_POR_DEFECTO;
+    const col = columnas();
     return { valores, tipos, estilos, merges, cols, rows, congelar: (col.headerRow || 0) + 1 };
   }
 
@@ -1272,7 +1383,7 @@
         token: state.config.token || 'udes2026',
         hoja: nombre, jornada: j ? j.id : nombre, fecha: hora(),
         tecnico: state.config.tecnico || j?.tecnico || '',
-        columnas: state.data?.columnas || COLUMNAS_POR_DEFECTO,
+        columnas: columnas(),
         total: items().length, modo: 'cargar',
         ...base, filas: filasActuales(),
       }));
@@ -1411,6 +1522,10 @@
       if (locales.has(f.serial)) { omitidos++; return; }
       if (f.estado === 'PENDIENTE') {
         const item = j.items.find((i) => i.serial === f.serial);
+        const filaSheet = Number(f.fila) || 0;
+        if (item && filaSheet && item.filaExcel !== filaSheet) {
+          item.filaExcel = filaSheet; cambios++;
+        }
         const pr = state.progress[j.id][f.serial];
         if (item && pr?.registrado) {
           delete state.progress[j.id][f.serial];
@@ -1430,7 +1545,7 @@
         item = { serial: f.serial, serialEquipo: norm(f.serialEquipo), areaId, edificio: f.edificio || area.edificio || '',
           piso: f.piso || area.piso || '', oficina: f.oficina || area.oficina || '',
           tipo: f.tipo || 'OTRO', programada: '', tecnico: f.tecnico || '',
-          duracion: f.horasTexto || '', filaExcel: null, serialValido: true };
+          duracion: f.horasTexto || '', filaExcel: Number(f.fila) || null, serialValido: true };
         if (!state.data.catalogo.some((c) => c.serial === f.serial)) {
           state.data.catalogo.push({ serial: f.serial, serialEquipo: norm(f.serialEquipo), areaId, edificio: item.edificio,
             piso: item.piso, oficina: item.oficina, tipo: item.tipo, serialValido: true });
@@ -1439,6 +1554,12 @@
         nuevo = true;
       }
       if (!item) return;
+      // La fila del Sheet pudo cambiar cuando se insertaron altas arriba:
+      // guardarla evita que el informe local escriba en filas viejas.
+      const filaSheet = Number(f.fila) || 0;
+      if (filaSheet && item.filaExcel !== filaSheet) {
+        item.filaExcel = filaSheet; cambios++;
+      }
       const pr = state.progress[j.id][f.serial];
       const firma = firmaFilaSheet(f);
       if (!nuevo && pr?.sheetFirma === firma) return; // ya se aplicó esta misma fila
@@ -1675,6 +1796,12 @@
   });
   view.addEventListener('change', (e) => {
     if (e.target.dataset.act === 'filtro-ed') { state.filtroEdificio = e.target.value; render(); }
+    if (e.target.dataset.act === 'alta-ed') {
+      // Al cambiar de edificio hay que refrescar las dependencias de ese edificio.
+      const ed = e.target.value; const sel = $('#altaArea');
+      if (sel) sel.innerHTML = areas().filter((a) => a.edificio === ed)
+        .map((a) => `<option value="${esc(a.id)}">${esc(a.oficina || a.piso)} · ${esc(a.piso)}</option>`).join('');
+    }
     if (e.target.id === 'fotoScanInput') {
       const f = e.target.files?.[0];
       if (f) escanearDesdeFoto(f);

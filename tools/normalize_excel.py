@@ -169,6 +169,7 @@ def main():
             edificio, piso, oficina = valor(1), valor(2), valor(3)
             serial = valor(4)
             tipo = valor(5)
+            serial_equipo = valor(13)  # columna opcional SERIAL EQUIPO
             if not serial and not tipo and not oficina:
                 continue
 
@@ -203,6 +204,7 @@ def main():
 
             item = {
                 "serial": serial,
+                "serialEquipo": serial_equipo,
                 "areaId": area_id,
                 "edificio": edificio,
                 "piso": piso,
@@ -230,6 +232,7 @@ def main():
             if serial not in catalogo:
                 catalogo[serial] = {
                     "serial": serial,
+                    "serialEquipo": serial_equipo,
                     "areaId": area_id,
                     "edificio": edificio,
                     "piso": piso,
@@ -259,7 +262,8 @@ def main():
         "columnas": {
             "edificio": 0, "piso": 1, "oficina": 2, "serial": 3, "tipo": 4,
             "programada": 5, "ejecutada": 6, "tecnico": 7, "semestre": 8,
-            "duracion": 9, "seguimiento": 10, "observaciones": 11, "headerRow": 0,
+            "duracion": 9, "seguimiento": 10, "observaciones": 11,
+            "serialEquipo": 12, "headerRow": 0,
         },
         "areas": sorted(areas.values(), key=lambda a: (a["edificio"], a["piso"], a["oficina"])),
         "catalogo": [catalogo[k] for k in sorted(catalogo)],

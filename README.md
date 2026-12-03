@@ -20,7 +20,7 @@ App para el celular que reemplaza el "pintar de colores" en el Excel.
 - **Cambio de dependencia:** si escaneas en un área distinta a la que aparece en la hoja, la app te avisa; al marcar en azul actualiza edificio/piso/oficina en el informe.
 - Se conservan las columnas A-L del archivo original y se colorea el número de inventario según el estado.
 - **Número de inventario en negro:** el fondo de la celda toma el color del estado, pero la fuente siempre se fuerza a negro (tanto al subir el cronograma como al guardar).
-- **Equipos nuevos en su área:** al dar de alta o reasignar, el equipo se inserta justo después del último registro de su misma dependencia (por ejemplo junto a *Antiguo Masira*), no al final. El JS calcula el final real de cada área incluso cuando edificio/piso/oficina vienen en celdas combinadas verticalmente, y rellena todos los datos del alta (serial, tipo, fecha, horas, observaciones y color) en la fila nueva.
+- **Equipos nuevos en su área:** al dar de alta o reasignar, el equipo se inserta justo después del último registro real de su misma dependencia (por ejemplo junto a *Antiguo Masira*), no al final. El JS calcula el final real de cada área incluso cuando edificio/piso/oficina vienen en celdas combinadas verticalmente, ignora filas vacías de borde y compara los nombres ignorando tildes y espacios dobles. Si el área cambió mucho de nombre, usa una coincidencia única por edificio/oficina o piso/oficina; solo si hay duda lo deja al final para no escribirlo en un área equivocada. El **informe .xlsx** aplica la misma regla: inserta cada alta dentro de su área, conserva las áreas y fechas que estaban en celdas combinadas y deja el resto del cronograma en su sitio.
 - **Escritura verificada:** el backend obtiene las combinaciones reales con `getMergedRanges()` y parte **solo la combinación completa** que toca la fila que se va a escribir (A, B, C, F, G y K son columnas combinadas en el cronograma). Después vuelve a unir el resto para conservar el formato, escribe serial, tipo, fecha, horas, observaciones y fondo, y comprueba que el serial **y el color** quedaron grabados. Si algo falla, lo registra y lo muestra en la app.
 - **Diagnóstico visible:** en *Datos → Google Sheets* aparecen la **versión del script**, la hora del último envío, cuántas filas se escribieron y los errores reales de Apps Script. Si la versión dice «sin respuesta» o es anterior a `2026-11-20d`, el Web App sigue ejecutando código viejo: hay que crear una **nueva versión** en Implementar → Administrar.
 - **Sin filas dobles:** si un sync anterior dejó una fila en blanco, el siguiente registro la reutiliza en vez de insertar otra. Tampoco se inserta nada al escanear/buscar un serial que ya está registrado.
@@ -134,6 +134,10 @@ Si no hay internet, el registro queda en cola en el teléfono y se envía solo a
 
 > La app no lee el Sheet con CORS directo: usa JSONP (`<script>`) porque Apps Script no envía cabeceras CORS. Por eso el despliegue debe ser **"Cualquier persona con el enlace"** y el token debe coincidir. Las hojas viejas `Informe`, `Cambios`, `Resumen` y `_estados` ya no se usan: se eliminan al subir el cronograma.
 
+### Pruebas automáticas del backend
+
+Con el servidor local encendido (`python -m http.server 8016`), desde la consola del navegador se cargan `tools/mock_test_sync.js` (16 pasos: escritura, colores, fechas, combinadas, altas y pull) y `tools/mock_areas_reales.js` (6 pasos sobre las **76 áreas reales** del cronograma: primera, intermedia, última y dos altas en la misma área). Ambos deben terminar en **16/16** y **6/6**, sin filas originales perdidas. El informe final se validó además con el Excel real: las altas quedan dentro de su área, con su color, fecha y serial de equipo, y `FECHA SEGUIMIENTO` vacía.
+
 ## 6) Etiquetas
 
 Datos → *Imprimir etiquetas* → filtra por edificio → Generar → imprime en papel adhesivo. Son Code128 con el serial exacto.
@@ -159,7 +163,7 @@ El APK trae la app completa dentro (no depende de internet), usa la cámara y gu
 El sello aparece en **Inicio**, justo debajo del nombre del archivo, y también en **Datos → Diagnóstico**. Debe aparecer algo como:
 
 ```
-App instalada: 2026-11-20-v36 · a1b2c3d · 2026-11-20T19:35Z
+App instalada: 2026-12-03-v39 · a1b2c3d · 2026-12-03T11:47Z
 ```
 
 El texto después del `·` es el **commit de GitHub con el que se compiló**. Si dice `local` o un commit anterior, el celular todavía tiene la APK vieja o el navegador sirvió una copia en caché. En ese caso toca **↻ Forzar actualización (borrar caché y recargar)** y reinstala el APK.
