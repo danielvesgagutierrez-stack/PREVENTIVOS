@@ -108,17 +108,34 @@
     });
 
     const hoja = new Sheet('2026-B', filas, merges);
+    const ss = {
+      getId: () => 'IDDEPRUEBA1234',
+      getSheets: () => [hoja],
+      getSheetByName: (n) => n === hoja.nombre ? hoja : null,
+    };
     window.SpreadsheetApp = {
-      getActiveSpreadsheet: () => ({ getId: () => 'ID', getSheets: () => [hoja], getSheetByName: (n) => n === hoja.nombre ? hoja : null }),
-      openById: () => ({ getId: () => 'ID', getSheets: () => [hoja], getSheetByName: (n) => n === hoja.nombre ? hoja : null }),
+      getActiveSpreadsheet: () => ss,
+      openById: () => ss,
+      create: () => ss,
     };
     const props = { SHEET_ID: 'IDDEPRUEBA1234' };
     window.PropertiesService = { getScriptProperties: () => ({ getProperty: (k) => props[k] || null, setProperty: (k, v) => { props[k] = v; } }) };
+    window.Utilities = {
+      DigestAlgorithm: { SHA_256: 'SHA_256' }, Charset: { UTF_8: 'UTF_8' },
+      computeDigest: () => [], getUuid: () => 'uuid-' + Date.now(),
+      formatDate: (d, tz, fmt) => String(fmt).replace('yyyy', d.getFullYear())
+        .replace('MM', String(d.getMonth() + 1).padStart(2, '0'))
+        .replace('dd', String(d.getDate()).padStart(2, '0'))
+        .replace('HH', String(d.getHours()).padStart(2, '0'))
+        .replace('mm', String(d.getMinutes()).padStart(2, '0')),
+    };
     window.LockService = { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) };
     window.ContentService = { MimeType: { JSON: 'json', JAVASCRIPT: 'js' }, createTextOutput: (s) => ({ setMimeType() { return this; }, toString() { return s; } }) };
+    window.Logger = { log: function () {} };
 
-    new Function(code + ';window.__api={doPost,doGet};')();
-    const post = (obj) => JSON.parse(window.__api.doPost({ postData: { contents: JSON.stringify(obj) } }).toString());
+    new Function(code + ';window.__api={doPost,doGet,escribirEstados};')();
+    const ses = { datos: { hoja: '2026-B', usuario: 'daniel', rol: 'user' } };
+    const post = (obj) => window.__api.escribirEstados(ss, obj, ses);
     const base = { token: 'udes2026', hoja: '2026-B', jornada: '2026-B', modo: 'total', total: items.length, fecha: '2026-12-02 10:00' };
     const serialesOriginales = new Set(items.map((i) => String(i.serial)));
     const serialesEnHoja = () => hoja.vals.map((f) => String(f[3] || ''));

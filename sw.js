@@ -1,8 +1,8 @@
-const CACHE = 'prev-v39';
+const CACHE = 'prev-v41';
 const ASSETS = [
   './', './index.html', './styles.css', './app.js', './version.js', './manifest.webmanifest',
   './vendor/zxing.min.js', './vendor/xlsx.full.min.js', './vendor/JsBarcode.all.min.js',
-  './vendor/exceljs.min.js', './data/equipos.json',
+  './vendor/exceljs.min.js',
   './icons/icon-192.png', './icons/icon-512.png'
 ];
 

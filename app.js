@@ -8,19 +8,31 @@
 
   // Las claves cambian con cada versión: Android conserva localStorage al
   // actualizar la APK, así que los datos viejos quedan guardados pero la app
-  // nueva arranca limpia y carga el equipos.json que viene dentro del paquete.
-  const APP_VERSION = '2026-12-03-v39';
-  const K = {
-    data: 'prev_dataset_v4',
-    progress: 'prev_progress_v4',
-    config: 'prev_config_v4',
-    jornada: 'prev_jornada_v4',
-    archivo: 'prev_archivo_v4',
-    pendiente: 'prev_pendiente_v4', // seriales que no se pudieron enviar (sin internet)
-    sync: 'prev_sync_v4',           // resultado de la última sincronización
-    cargar: 'prev_cargar_v4',       // cronograma pendiente de subir al Sheet
-    firma: 'prev_firma_v4',         // huella de lo ya enviado: evita reenviar lo idéntico
+  // nueva arranca limpia y cada usuario carga e importa su propio cronograma.
+  const APP_VERSION = '2026-12-03-v41';
+  // Pega aquí la URL /exec de la Web App de Apps Script para que los usuarios
+  // no tengan que configurarla. Si se deja vacía, se puede pegar en el login.
+  const URL_WEBAPP = '';
+  const K_BASE = {
+    data: 'prev_dataset_v5',
+    progress: 'prev_progress_v5',
+    config: 'prev_config_v5',
+    jornada: 'prev_jornada_v5',
+    archivo: 'prev_archivo_v5',
+    pendiente: 'prev_pendiente_v5', // seriales que no se pudieron enviar (sin internet)
+    sync: 'prev_sync_v5',           // resultado de la última sincronización
+    cargar: 'prev_cargar_v5',       // cronograma pendiente de subir al Sheet
+    firma: 'prev_firma_v5',         // huella de lo ya enviado: evita reenviar lo idéntico
+    sesion: 'prev_sesion_v5',       // token de la cuenta que tiene la sesión abierta
   };
+  const K = { ...K_BASE };
+  const K_NS = ['data', 'progress', 'jornada', 'archivo', 'pendiente', 'sync', 'cargar', 'firma'];
+
+  /** Cada cuenta guarda sus datos en su propio espacio dentro del teléfono. */
+  function usarNamespace(usuario) {
+    const ns = ':' + clave(usuario || 'anon');
+    K_NS.forEach((k) => { K[k] = K_BASE[k] + ns; });
+  }
 
   const ESTADOS = {
     OK:        { label: 'Hecho',                    desc: 'Sin novedades',                  argb: 'FF92D050' },
@@ -41,6 +53,8 @@
     ruta: '#/inicio', areaActual: null, seleccion: null, seleccionSerial: null,
     horas: '1 hora', filtroEdificio: '', filtroTexto: '', hojas: [],
     ultimoScan: { texto: '', hora: 0 }, filtroTimer: null,
+    sesion: null, adminUsuarios: null, adminCargando: false, adminMsg: '',
+    adminIntentado: false, mostrarUrl: false,
   };
 
   const $ = (sel) => document.querySelector(sel);
@@ -108,6 +122,161 @@
     setTimeout(() => URL.revokeObjectURL(url), 8000);
   }
 
+  /* ---------------- sesión y API ---------------- */
+
+  function tokenSesion() { return state.sesion?.token || ''; }
+  function hojaRemota() { return norm(state.sesion?.hoja) || nombreHoja(); }
+  function apiUrl() { return norm(state.config.url || URL_WEBAPP); }
+
+  /** SHA-256 de la contraseña: la clave nunca viaja en texto plano. */
+  async function passHash(texto) {
+    if (!window.crypto?.subtle) throw new Error('Abre la app por HTTPS para poder iniciar sesión');
+    const datos = new TextEncoder().encode(String(texto));
+    const buf = await crypto.subtle.digest('SHA-256', datos);
+    return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  let apiSeq = 0;
+  /** Llamada JSONP con respuesta legible (login, recuperación y panel admin). */
+  function jsonpApi(params, timeoutMs) {
+    const destino = apiUrl();
+    if (!destino) return Promise.reject(new Error('Falta la URL del Web App. Configúrala en Datos.'));
+    const cb = '__prevApi' + (++apiSeq) + '_' + Date.now();
+    return new Promise((res, rej) => {
+      const s = document.createElement('script');
+      let terminado = false;
+      const fin = (ok, valor) => {
+        if (terminado) return;
+        terminado = true;
+        clearTimeout(t);
+        try { s.remove(); } catch (_) {}
+        try { delete window[cb]; } catch (_) { window[cb] = undefined; }
+        if (ok) res(valor); else rej(new Error('No se pudo conectar con el servidor'));
+      };
+      const t = setTimeout(() => fin(false), timeoutMs || 20000);
+      window[cb] = (data) => {
+        if (data?.caducada && state.sesion) sesionExpirada('Tu sesión expiró. Entra de nuevo.');
+        fin(true, data || { ok: false, error: 'Respuesta vacía' });
+      };
+      const sep = destino.indexOf('?') >= 0 ? '&' : '?';
+      const query = Object.entries(params)
+        .filter(([, v]) => v !== undefined && v !== null && v !== '')
+        .map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v)).join('&');
+      s.src = destino + sep + query + '&callback=' + cb + '&t=' + Date.now();
+      s.onerror = () => fin(false);
+      document.head.appendChild(s);
+    });
+  }
+
+  function sesionExpirada(msg) {
+    if (!state.sesion) return;
+    try { localStorage.removeItem(K.sesion); } catch (_) {}
+    try { localStorage.setItem('prev_aviso_v5', msg || 'Tu sesión expiró. Entra de nuevo.'); } catch (_) {}
+    state.sesion = null;
+    location.hash = '#/login';
+    setTimeout(() => location.reload(), 250);
+  }
+
+  function cerrarSesion(msg) {
+    const token = tokenSesion();
+    if (token) jsonpApi({ accion: 'logout', token }).catch(() => {});
+    state.sesion = null;
+    try { localStorage.removeItem(K.sesion); } catch (_) {}
+    if (msg) { try { localStorage.setItem('prev_aviso_v5', msg); } catch (_) {} }
+    location.hash = '#/login';
+    setTimeout(() => location.reload(), 250);
+  }
+
+  function entrarSesion(ses) {
+    state.sesion = ses;
+    escribir(K.sesion, ses);
+    try { localStorage.removeItem('prev_aviso_v5'); } catch (_) {}
+    usarNamespace(ses.usuario);
+  }
+
+  async function hacerLogin() {
+    const usuario = norm($('#loginUsuario')?.value).toLowerCase().replace(/\s+/g, '');
+    const pass = $('#loginPass')?.value || '';
+    if (!usuario) return toast('Escribe tu usuario');
+    if (pass.length < 4) return toast('Escribe tu contraseña');
+    toast('Entrando…');
+    try {
+      const r = await jsonpApi({ accion: 'login', usuario, pass: await passHash(pass) });
+      if (!r.ok) return toast(r.error || 'No se pudo entrar');
+      entrarSesion({ token: r.token, usuario: r.usuario, nombre: r.nombre,
+        rol: r.rol, hoja: r.hoja });
+      location.hash = '#/inicio';
+      setTimeout(() => location.reload(), 120);
+    } catch (e) { toast(e.message); }
+  }
+
+  async function hacerRecuperar() {
+    const usuario = norm($('#recUsuario')?.value).toLowerCase().replace(/\s+/g, '');
+    const cedula = digitos($('#recCedula')?.value);
+    const fecha = $('#recFecha')?.value || '';
+    const pass = $('#recPass')?.value || '';
+    const pass2 = $('#recPass2')?.value || '';
+    if (!usuario) return toast('Escribe tu usuario');
+    if (cedula.length < 6) return toast('Escribe tu cédula');
+    if (!fecha) return toast('Escribe la fecha de expedición');
+    if (pass.length < 4) return toast('La nueva contraseña debe tener al menos 4 caracteres');
+    if (pass !== pass2) return toast('Las contraseñas no coinciden');
+    try {
+      const r = await jsonpApi({ accion: 'recuperar', usuario, cedula, fecha,
+        pass: await passHash(pass) });
+      if (!r.ok) return toast(r.error || 'No se pudo recuperar la cuenta');
+      try { localStorage.setItem('prev_aviso_v5', r.mensaje || 'Contraseña actualizada. Entra de nuevo.'); } catch (_) {}
+      location.hash = '#/login';
+      setTimeout(() => location.reload(), 120);
+    } catch (e) { toast(e.message); }
+  }
+
+  async function hacerCambioPass() {
+    const actual = $('#passActual')?.value || '';
+    const nueva = $('#passNueva')?.value || '';
+    const nueva2 = $('#passNueva2')?.value || '';
+    if (!actual) return toast('Escribe la contraseña actual');
+    if (nueva.length < 4) return toast('La nueva contraseña debe tener al menos 4 caracteres');
+    if (nueva !== nueva2) return toast('Las contraseñas no coinciden');
+    try {
+      const r = await jsonpApi({ accion: 'cambiar', token: tokenSesion(),
+        actual: await passHash(actual), pass: await passHash(nueva) });
+      if (!r.ok) return toast(r.error || 'No se pudo cambiar la contraseña');
+      cerrarSesion(r.mensaje || 'Contraseña cambiada. Entra de nuevo.');
+    } catch (e) { toast(e.message); }
+  }
+
+  /** Envía una acción de administración por POST y luego refresca la lista.
+   *  Como el POST no-cors no deja leer la respuesta, se comprueba el resultado
+   *  en la lista que se vuelve a pedir por JSONP. */
+  async function adminEnviar(params, mensaje, verificar) {
+    const destino = apiUrl();
+    if (!destino) return toast('Falta la URL del Web App');
+    state.adminMsg = '';
+    try {
+      await postSheet(destino, JSON.stringify(Object.assign({ token: tokenSesion() }, params)));
+      state.adminUsuarios = null;
+      state.adminIntentado = false;
+      const lista = await cargarAdmin();
+      const aviso = verificar ? verificar(lista || []) : '';
+      if (aviso) return toast(aviso);
+      if (mensaje) toast(mensaje);
+    } catch (e) { toast('No se pudo conectar: ' + e.message); }
+  }
+
+  async function cargarAdmin() {
+    if (state.adminCargando) return state.adminUsuarios;
+    state.adminCargando = true;
+    state.adminIntentado = true;
+    try {
+      const r = await jsonpApi({ accion: 'admin_usuarios', token: tokenSesion() });
+      if (r.ok) { state.adminUsuarios = r.usuarios; }
+      else if (!r.caducada) toast(r.error || 'No se pudo cargar la lista');
+    } catch (e) { toast(e.message); }
+    finally { state.adminCargando = false; render(); }
+    return state.adminUsuarios;
+  }
+
   /* ---------------- IndexedDB: fotos y archivo original ---------------- */
 
   function db() {
@@ -139,10 +308,13 @@
       });
     } catch (_) { return null; }
   }
-  const fotoGuardar = (s, url) => idbPoner('fotos', state.jornadaId + '|' + s, url);
-  const fotoLeer = (s) => idbObtener('fotos', state.jornadaId + '|' + s);
-  const archivoGuardar = (blob) => idbPoner('archivos', 'original', blob);
-  const archivoLeer = () => idbObtener('archivos', 'original');
+  function nsDato(valor) {
+    return (state.sesion?.usuario ? clave(state.sesion.usuario) + '|' : '') + valor;
+  }
+  const fotoGuardar = (s, url) => idbPoner('fotos', nsDato(state.jornadaId + '|' + s), url);
+  const fotoLeer = (s) => idbObtener('fotos', nsDato(state.jornadaId + '|' + s));
+  const archivoGuardar = (blob) => idbPoner('archivos', nsDato('original'), blob);
+  const archivoLeer = () => idbObtener('archivos', nsDato('original'));
 
   /* ---------------- estado ---------------- */
 
@@ -153,7 +325,8 @@
   // jornada ("Preventivo B 2026") el backend crea una hoja nueva y la app
   // parece no ver ningún cambio.
   function nombreHoja() {
-    return norm(state.config.hoja) || state.archivoMeta?.hoja || state.data?.hoja || jornada()?.nombre || 'Informe';
+    return norm(state.archivoMeta?.hoja) || norm(state.config.hoja) || state.data?.hoja
+      || jornada()?.nombre || state.sesion?.hoja || 'Informe';
   }
   function items() { return jornada()?.items || []; }
   function areas() { return state.data?.areas || []; }
@@ -203,25 +376,25 @@
   /* ---------------- carga ---------------- */
 
   async function cargar() {
-    // La configuración sí se hereda de la versión anterior para no volver a
-    // pegar la URL del Web App; los datos y registros viejos NO se heredan.
-    let cfg = leer(K.config, null);
-    if (!cfg) {
+    // Recupera la sesión guardada y separa los datos por cuenta antes de leer.
+    const ses = leer(K.sesion, null);
+    state.sesion = ses && ses.token && ses.usuario ? ses : null;
+    if (state.sesion) usarNamespace(state.sesion.usuario);
+    // La URL del servidor es global; los datos y registros son de cada cuenta.
+    let cfg = leer(K.config, null) || {};
+    if (!cfg.url && !cfg.tecnico) {
       const anterior = leer('prev_config_v3', null);
-      if (anterior && (anterior.url || anterior.tecnico)) { cfg = anterior; escribir(K.config, cfg); }
+      if (anterior && (anterior.url || anterior.tecnico)) cfg = anterior;
     }
-    state.config = cfg || { url: '', token: 'udes2026', tecnico: '' };
+    state.config = { url: norm(cfg.url) || URL_WEBAPP, token: '',
+      tecnico: cfg.tecnico || '', hoja: norm(cfg.hoja) || '' };
+    if (state.config.url !== norm(cfg.url)) escribir(K.config, state.config);
     state.progress = leer(K.progress, {});
     state.archivoMeta = leer(K.archivo, null);
     const guardado = leer(K.data, null);
-    if (guardado?.jornadas?.length) state.data = guardado;
-    else {
-      try {
-        const r = await fetch('data/equipos.json', { cache: 'no-cache' });
-        state.data = r.ok ? await r.json() : null;
-        if (state.data) guardarDataset();
-      } catch (_) { state.data = null; }
-    }
+    // Arranque limpio: cada usuario importa su propio Excel. Ya no se precarga
+    // el cronograma de ejemplo dentro de la APK.
+    state.data = guardado?.jornadas?.length ? guardado : null;
     if (state.data?.jornadas?.length) state.jornadaId = state.data.jornadas[0].id;
     if (!norm(state.config.hoja)) {
       const sugerida = state.archivoMeta?.hoja || state.data?.hoja || '';
@@ -242,29 +415,46 @@
     detenerEscanner();
     state.ruta = rutaActual();
     const p = partes();
+    const publica = p[0] === 'login' || p[0] === 'recuperar';
+    if (!state.sesion && !publica) { location.hash = '#/login'; return; }
+    if (state.sesion && publica) { location.hash = '#/inicio'; return; }
     const vistas = {
       inicio: viewInicio, areas: viewAreas, area: viewArea, escanear: viewEscanear,
       equipo: viewEquipo, alta: viewAlta, datos: viewDatos, ayuda: viewAyuda,
       etiquetas: viewEtiquetas, 'elegir-hoja': viewElegirHoja,
+      login: viewLogin, recuperar: viewRecuperar, cuenta: viewCuenta,
+      'cambiar-pass': viewCambiarPass, admin: viewAdmin,
     };
-    const fn = vistas[p[0]] || viewInicio;
-    $('#topbar').hidden = p[0] === 'escanear';
+    const fn = vistas[p[0]] || (state.sesion ? viewInicio : viewLogin);
+    $('#topbar').hidden = p[0] === 'escanear' || publica;
+    const nav = document.getElementById('bottomnav');
+    if (nav) nav.hidden = publica;
+    const btnCuenta = document.getElementById('btnCuenta');
+    if (btnCuenta) btnCuenta.hidden = publica;
     const j = jornada();
     document.getElementById('titulo').textContent = {
       inicio: 'Preventivos', areas: 'Áreas y dependencias', area: p[1] ? areaNombre(decodeURIComponent(p[1])) : 'Área',
       escanear: 'Escanear', equipo: 'Equipo', alta: 'Dar de alta', datos: 'Datos e informe',
       ayuda: 'Cómo se usa', etiquetas: 'Etiquetas', 'elegir-hoja': 'Elegir hoja',
+      login: 'Iniciar sesión', recuperar: 'Recuperar contraseña', cuenta: 'Mi cuenta',
+      'cambiar-pass': 'Cambiar contraseña', admin: 'Administrar usuarios',
     }[p[0]] || 'Preventivos';
-    document.getElementById('subtitulo').textContent = p[0] === 'escanear'
-      ? 'Apunta la cámara al código de barras'
-      : j ? `${j.nombre} · ${j.tecnico || 'sin técnico'}` : 'Sin cronograma cargado';
-    $('#btnBack').hidden = ['inicio', 'areas', 'escanear', 'datos', 'elegir-hoja'].includes(p[0]);
+    document.getElementById('subtitulo').textContent = publica
+      ? 'Cada persona con su propia hoja'
+      : p[0] === 'escanear'
+        ? 'Apunta la cámara al código de barras'
+        : j ? `${j.nombre} · ${j.tecnico || 'sin técnico'}` : 'Sin cronograma cargado';
+    $('#btnBack').hidden = ['inicio', 'areas', 'escanear', 'datos', 'elegir-hoja', 'login', 'recuperar', 'cuenta', 'cambiar-pass', 'admin'].includes(p[0]);
     document.querySelectorAll('#bottomnav button').forEach((b) => {
       b.classList.toggle('active', b.dataset.nav === p[0] || (p[0] === 'equipo' && b.dataset.nav === 'escanear'));
     });
     view.innerHTML = fn(p);
     window.scrollTo(0, 0);
     if (p[0] === 'escanear') setTimeout(iniciarEscanner, 40);
+    if (p[0] === 'admin' && state.sesion?.rol === 'admin' && !state.adminUsuarios
+      && !state.adminCargando && !state.adminIntentado) {
+      setTimeout(() => cargarAdmin(), 30);
+    }
     if (p[0] === 'equipo') {
       fotoLeer(decodeURIComponent(p[1] || '')).then((url) => {
         const d = $('#fotoActual');
@@ -277,7 +467,137 @@
 
   function sinDatos() {
     return `<div class="card vacio"><b>No hay cronograma cargado</b>
-      Sube el Excel del mantenimiento desde Inicio o Datos.</div>`;
+      Sube tu Excel del mantenimiento para empezar. Cada usuario trabaja en su propia hoja.
+      <div class="mt"><button class="btn primary" data-act="subir">⇧ Subir mi cronograma</button></div>
+    </div>`;
+  }
+
+  function avisoLogin() {
+    // Se guarda como texto plano (no JSON), por eso no se usa leer().
+    let a = '';
+    try { a = localStorage.getItem('prev_aviso_v5') || ''; } catch (_) {}
+    // El aviso se conserva hasta que la persona logre entrar, para que no se
+    // pierda si la pantalla se vuelve a dibujar o el teléfono recarga.
+    return a ? `<div class="aviso-info">${esc(a)}</div>` : '';
+  }
+
+  function viewLogin() {
+    const sinUrl = !apiUrl();
+    const editarUrl = sinUrl || state.mostrarUrl;
+    let servidor = '';
+    try { servidor = new URL(apiUrl()).host; } catch (_) { servidor = apiUrl() || '—'; }
+    return `<div class="login-wrap">
+      <div class="login-logo">UDES</div>
+      <h1 class="login-title">Preventivos</h1>
+      <p class="small muted center">Mantenimiento preventivo de equipos</p>
+      ${avisoLogin()}
+      <div class="card">
+        <h2>Iniciar sesión</h2>
+        ${editarUrl ? `<label class="campo" for="loginUrl">URL del Web App</label>
+          <input class="campo" id="loginUrl" placeholder="https://script.google.com/macros/s/…/exec" value="${esc(state.config.url || '')}">
+          <button class="btn block mt" data-act="guardar-url">Guardar servidor</button>
+          <hr class="sep">` : ''}
+        <label class="campo" for="loginUsuario">Usuario</label>
+        <input class="campo" id="loginUsuario" autocapitalize="none" autocomplete="username" placeholder="Ej. daniel">
+        <label class="campo" for="loginPass">Contraseña</label>
+        <div class="row">
+          <input class="campo grow" id="loginPass" type="password" autocomplete="current-password" placeholder="Tu contraseña">
+          <button class="btn sm" data-act="ver-pass" data-target="loginPass" type="button" aria-label="Mostrar contraseña">👁</button>
+        </div>
+        <button class="btn primary block mt" data-act="entrar" type="button">Entrar</button>
+        <button class="btn block mt" data-act="go" data-hash="#/recuperar" type="button">Olvidé mi contraseña</button>
+        <p class="tiny muted center mt">Si aún no tienes cuenta, pide al administrador que te cree una.</p>
+        ${!editarUrl ? `<p class="tiny muted center mt">Servidor: ${esc(servidor)} · <button class="btn as-link" data-act="cambiar-url" type="button">Cambiar</button></p>` : ''}
+      </div>
+      <p class="tiny muted center">v${esc(APP_VERSION)} · ${esc(window.APP_BUILD || 'local')}</p>
+    </div>`;
+  }
+
+  function viewRecuperar() {
+    return `<div class="login-wrap">
+      <div class="login-logo">UDES</div>
+      <h1 class="login-title">Recuperar contraseña</h1>
+      <p class="small muted center">Confirma tu identidad con los datos que registró el administrador.</p>
+      <div class="card">
+        <h2>Datos de la cuenta</h2>
+        <label class="campo" for="recUsuario">Usuario</label>
+        <input class="campo" id="recUsuario" autocapitalize="none" autocomplete="username" placeholder="Ej. daniel">
+        <label class="campo" for="recCedula">Cédula</label>
+        <input class="campo" id="recCedula" inputmode="numeric" autocomplete="off" placeholder="Número de cédula">
+        <label class="campo" for="recFecha">Fecha de expedición</label>
+        <input class="campo" id="recFecha" type="date">
+        <hr class="sep">
+        <label class="campo" for="recPass">Nueva contraseña</label>
+        <input class="campo" id="recPass" type="password" autocomplete="new-password" placeholder="Mínimo 4 caracteres">
+        <label class="campo" for="recPass2">Repite la nueva contraseña</label>
+        <input class="campo" id="recPass2" type="password" autocomplete="new-password">
+        <button class="btn primary block mt" data-act="recuperar" type="button">Cambiar contraseña</button>
+        <button class="btn block mt" data-act="go" data-hash="#/login" type="button">Volver al login</button>
+        <p class="tiny muted center mt">Después de varios intentos fallidos la cuenta se bloquea 15 minutos.</p>
+      </div>
+    </div>`;
+  }
+
+  function viewCuenta() {
+    const s = state.sesion || {};
+    return `<div class="card"><h2>Mi cuenta</h2>
+      <div class="row spread"><div class="grow"><b>${esc(s.nombre || s.usuario || '')}</b>
+        <div class="small muted">@${esc(s.usuario || '')} · ${esc(s.rol === 'admin' ? 'Administrador' : 'Usuario')}</div>
+        <div class="tiny muted">Hoja asignada: ${esc(s.hoja || '—')}</div></div></div>
+      <button class="btn block mt" data-act="go" data-hash="#/cambiar-pass">Cambiar mi contraseña</button>
+      ${s.rol === 'admin' ? '<button class="btn primary block mt" data-act="go" data-hash="#/admin">Administrar usuarios</button>' : ''}
+      <button class="btn block mt" data-act="logout">Cerrar sesión</button>
+    </div>`;
+  }
+
+  function viewCambiarPass() {
+    return `<div class="card"><h2>Cambiar contraseña</h2>
+      <label class="campo" for="passActual">Contraseña actual</label>
+      <input class="campo" id="passActual" type="password" autocomplete="current-password">
+      <label class="campo" for="passNueva">Nueva contraseña</label>
+      <input class="campo" id="passNueva" type="password" autocomplete="new-password">
+      <label class="campo" for="passNueva2">Repite la nueva contraseña</label>
+      <input class="campo" id="passNueva2" type="password" autocomplete="new-password">
+      <button class="btn primary block mt" data-act="cambiar-pass" type="button">Guardar contraseña</button>
+      <p class="tiny muted center mt">Al cambiarla se cerrará la sesión en este teléfono.</p>
+    </div>`;
+  }
+
+  function viewAdmin() {
+    if (state.sesion?.rol !== 'admin') {
+      return `<div class="card vacio"><b>Solo administrador</b>Esta sección es para gestionar las cuentas.</div>`;
+    }
+    const lista = state.adminUsuarios;
+    return `<div class="card"><h2>Crear usuario</h2>
+      <p class="small muted">Se crea una pestaña vacía en tu Google Sheet. La contraseña inicial es la cédula; el usuario la cambia al entrar.</p>
+      <label class="campo" for="nuUsuario">Usuario (alias)</label>
+      <input class="campo" id="nuUsuario" autocapitalize="none" placeholder="Ej. daniel">
+      <label class="campo" for="nuNombre">Nombre completo</label>
+      <input class="campo" id="nuNombre" placeholder="Ej. Daniel Vélez">
+      <label class="campo" for="nuCedula">Cédula</label>
+      <input class="campo" id="nuCedula" inputmode="numeric" autocomplete="off">
+      <label class="campo" for="nuFecha">Fecha de expedición</label>
+      <input class="campo" id="nuFecha" type="date">
+      <label class="campo" for="nuRol">Rol</label>
+      <select class="campo" id="nuRol"><option value="user">Usuario</option><option value="admin">Administrador</option></select>
+      <button class="btn primary block mt" data-act="admin-crear" type="button">Crear usuario y su hoja</button>
+      ${state.adminMsg ? `<div class="aviso-ok mt">${esc(state.adminMsg)}</div>` : ''}
+    </div>
+    <div class="card"><div class="row spread"><h2 style="margin:0">Usuarios (${lista ? lista.length : '…'})</h2>
+      <button class="btn sm" data-act="admin-refrescar" type="button">↻</button></div>
+      ${!lista ? '<p class="small muted mt">Cargando usuarios…</p>' : `<div class="lista mt">
+        ${lista.map((u) => `<div class="item admin-item">
+          <div class="item-main"><strong>${esc(u.nombre || u.usuario)} ${u.rol === 'admin' ? '<span class="tag">ADMIN</span>' : ''}</strong>
+            <small>@${esc(u.usuario)} · hoja ${esc(u.hoja)} · ${esc(u.cedula)}</small>
+            <small>${u.activo ? '<span style="color:#16a34a">Activo</span>' : '<span style="color:#b91c1c">Inactivo</span>'}${u.bloqueado ? ' · bloqueado por intentos' : ''}</small></div>
+          <div class="admin-actions">
+            ${u.usuario === state.sesion?.usuario ? '<span class="tiny muted">Tu cuenta</span>' : `
+              <button class="btn sm" data-act="admin-reset" data-usuario="${esc(u.usuario)}" type="button">Reset</button>
+              <button class="btn sm" data-act="admin-toggle" data-usuario="${esc(u.usuario)}" data-activo="${u.activo ? '1' : '0'}" type="button">${u.activo ? 'Desactivar' : 'Activar'}</button>`}
+          </div></div>`).join('')}
+      </div>`}
+      <p class="tiny muted mt">Reset deja la contraseña igual a la cédula. Si el usuario no puede entrar, desactívalo o restablécele la clave.</p>
+    </div>`;
   }
 
   function viewInicio() {
@@ -504,8 +824,8 @@
         <button class="btn block mt" data-act="subir">⇧ Subir / cambiar cronograma</button>
         <div class="small muted mt">Archivo: ${esc(state.archivoMeta?.nombre || state.data?.fuente || '—')}<br>Hoja: ${esc(state.archivoMeta?.hoja || '—')}</div>
       </div>
-      <div class="card"><h2>Google Sheets (opcional)</h2>
-        <p class="small muted">Solo se envían los equipos <b>registrados</b> a la hoja <b>${esc(nombreHoja())}</b>, al dar <b>Guardar y seguir</b>. El auto-sync (abrir, señal, background y cada 2 min) manda únicamente lo que cambió y trae lo del Sheet; si no hay cambios, solo consulta. Los escaneos seguidos se agrupan en una sola lectura. Sin internet queda en cola y se reenvía todo junto.</p>
+      <div class="card"><h2>Google Sheets</h2>
+        <p class="small muted">Solo se envían los equipos <b>registrados</b> a tu pestaña <b>${esc(hojaRemota())}</b>, al dar <b>Guardar y seguir</b>. El auto-sync (abrir, señal, background y cada 2 min) manda únicamente lo que cambió y trae lo del Sheet; si no hay cambios, solo consulta. Los escaneos seguidos se agrupan en una sola lectura. Sin internet queda en cola y se reenvía todo junto.</p>
         ${pendientes().length ? `<p class="small" style="color:#b45309">⏳ ${pendientes().length} registro(s) esperando para enviar</p>` : '<p class="small muted">✓ Sin registros pendientes</p>'}
         <p class="small muted">↻ Auto-sync: al abrir, al escanear, al volver la señal y cada 2 min. Última: ${esc(sy?.hora || '—')}${sy?.cambios ? ' · ' + sy.cambios + ' cambio(s) traídos' : ''}${sy?.sinCambios ? ' · sin cambios (solo consulta)' : (sy?.enviadas !== undefined ? ' · ' + sy.enviadas + ' enviadas' : '')}</p>
         ${sy?.coloreadas !== undefined ? `<p class="small muted">Sheet leído: ${sy.coloreadas} con color · ${sy.conDatos} con datos (fecha/horas/observaciones)</p>` : ''}
@@ -521,13 +841,12 @@
           ${sy?.ultimo?.error ? `<br><span style="color:#b91c1c">Error: ${esc(sy.ultimo.error)}</span>` : ''}
         </div>
         <button class="btn block mt" data-act="limpiar-cache">↻ Forzar actualización (borrar caché y recargar)</button>
-        <label class="campo" for="cfgUrl">URL del Web App</label>
-        <input class="campo" id="cfgUrl" placeholder="https://script.google.com/macros/s/…/exec" value="${esc(state.config.url || '')}">
-        <label class="campo" for="cfgHoja">Nombre de la hoja en Google Sheets</label>
-        <input class="campo" id="cfgHoja" placeholder="2026-B" value="${esc(nombreHoja())}">
-        <p class="tiny muted">Debe ser exactamente el nombre de la hoja que se creó al subir el cronograma (por ejemplo <b>2026-B</b>). Si dice <b>Preventivo B 2026</b>, la app está escribiendo en una hoja nueva y vacía.</p>
-        <label class="campo" for="cfgToken">Clave secreta</label>
-        <input class="campo" id="cfgToken" value="${esc(state.config.token || '')}">
+        ${state.sesion?.rol === 'admin' ? `
+          <label class="campo" for="cfgUrl">URL del Web App (solo administrador)</label>
+          <input class="campo" id="cfgUrl" placeholder="https://script.google.com/macros/s/…/exec" value="${esc(state.config.url || '')}">
+        ` : ''}
+        <div class="small muted mt">Cuenta: <b>@${esc(state.sesion?.usuario || '')}</b><br>
+          Pestaña asignada en Google Sheets: <b>${esc(state.sesion?.hoja || '—')}</b></div>
         <label class="campo" for="cfgTecnico">Técnico</label>
         <input class="campo" id="cfgTecnico" placeholder="TU NOMBRE" value="${esc(state.config.tecnico || '')}">
         <div class="btn-grid mt"><button class="btn" data-act="guardar-config">Guardar datos</button>
@@ -538,7 +857,7 @@
         ${a.slice(0, 30).map((x) => `<div class="alerta">Fila ${esc(x.fila)} · <span class="mono">${esc(x.serial)}</span> · ${esc(x.motivo)}</div>`).join('')}</div>` : ''}
       <div class="card"><h2>Zona de cuidado</h2>
         <button class="btn block" data-act="borrar-progreso">Borrar registros de esta jornada</button>
-        <button class="btn block mt" data-act="olvidar">Olvidar cronograma y volver al inicial</button></div>`;
+        <button class="btn block mt" data-act="olvidar">Olvidar cronograma de este teléfono</button></div>`;
   }
 
   function viewAyuda() {
@@ -649,7 +968,7 @@
     setEstado(serial, { estado, novedad: observacionFinal(estado, nota, item), horas, horasTexto: ht, serialEquipo, extra });
     vibrar(120);
     state.seleccion = null; state.seleccionSerial = null;
-    if (norm(state.config.url)) {
+    if (apiUrl() && tokenSesion()) {
       // La pantalla no espera a la red: el registro ya quedó guardado en el
       // teléfono. El envío sigue en segundo plano y se reintenta solo.
       toast(`${ESTADOS[estado].label} · ${serial} · enviando…`);
@@ -690,7 +1009,7 @@
     state.areaActual = areaId;
     setEstado(serial, { estado: 'ALTA', novedad: nota, horas, horasTexto: ht, serialEquipo });
     guardarDataset(); vibrar(120);
-    if (norm(state.config.url)) {
+    if (apiUrl() && tokenSesion()) {
       toast('Agregado en azul · enviando…');
       enviarFila(serial).then((enviado) => {
         if (enviado) {
@@ -706,7 +1025,7 @@
 
   /** Al escanear: solo trae cambios (o reenvía la cola). Nada de POST completo. */
   function actualizarPorScan() {
-    if (!norm(state.config.url) || !state.data) return;
+    if (!apiUrl() || !tokenSesion() || !state.data) return;
     if (pendientes().length) reintentarPendientes().then(() => solicitarPull());
     else solicitarPull();
   }
@@ -1371,17 +1690,17 @@
     return { valores, tipos, estilos, merges, cols, rows, congelar: (col.headerRow || 0) + 1 };
   }
 
-  /** Reemplaza el Google Sheet completo por la hoja del cronograma que se acaba de cargar. */
+  /** Reemplaza la pestaña remota de ESTA cuenta con la hoja del cronograma cargado. */
   async function subirCronograma(nombre) {
-    const url = norm(state.config.url);
-    if (!url || !nombre) { escribir(K.cargar, { hoja: nombre }); return false; }
+    const url = apiUrl();
+    if (!url || !nombre || !tokenSesion()) { escribir(K.cargar, { hoja: nombre }); return false; }
     try {
       const base = await serializarHoja(nombre);
       if (!base) throw new Error('No se pudo leer el Excel original');
       const j = jornada();
       await postSheet(url, JSON.stringify({
-        token: state.config.token || 'udes2026',
-        hoja: nombre, jornada: j ? j.id : nombre, fecha: hora(),
+        token: tokenSesion(),
+        hoja: hojaRemota(), jornada: j ? j.id : nombre, fecha: hora(),
         tecnico: state.config.tecnico || j?.tecnico || '',
         columnas: columnas(),
         total: items().length, modo: 'cargar',
@@ -1408,14 +1727,14 @@
 
   /** Envía UN solo equipo al Google Sheet en cuanto se guarda. Devuelve true si llegó. */
   async function enviarFila(serial) {
-    const url = norm(state.config.url);
-    if (!url) return false;
+    const url = apiUrl();
+    if (!url || !tokenSesion()) return false;
     const j = jornada();
     const item = items().find((i) => i.serial === serial);
     if (!item) return false;
     try {
-      await postSheet(url, JSON.stringify({ token: state.config.token,
-        hoja: nombreHoja(), jornada: j.id, fecha: hora(),
+      await postSheet(url, JSON.stringify({ token: tokenSesion(),
+        hoja: hojaRemota(), jornada: j.id, fecha: hora(),
         tecnico: state.config.tecnico || j.tecnico || '', columnas: columnas(),
         total: items().length, modo: 'fila', filas: [filaPayload(item, progreso(j.id, serial), j, true)] }));
       limpiarPendiente(serial);
@@ -1425,15 +1744,15 @@
 
   /** Reenvía toda la cola en UN solo POST en vez de uno por serial. */
   async function reintentarPendientes() {
-    const url = norm(state.config.url);
+    const url = apiUrl();
     const lista = pendientes().filter((s) => items().some((i) => i.serial === s));
-    if (!url || !lista.length) return;
+    if (!url || !tokenSesion() || !lista.length) return;
     const j = jornada(); if (!j) return;
     const filas = lista.map((s) => filaPayload(items().find((i) => i.serial === s),
       progreso(j.id, s), j, true));
     try {
-      await postSheet(url, JSON.stringify({ token: state.config.token,
-        hoja: nombreHoja(), jornada: j.id, fecha: hora(),
+      await postSheet(url, JSON.stringify({ token: tokenSesion(),
+        hoja: hojaRemota(), jornada: j.id, fecha: hora(),
         tecnico: state.config.tecnico || j.tecnico || '', columnas: columnas(),
         total: items().length, modo: 'fila', filas }));
       escribir(K.pendiente, []);
@@ -1454,7 +1773,7 @@
 
   /** Pide traer cambios del Sheet, agrupando las solicitudes simultáneas. */
   function solicitarPull() {
-    if (!state.data || !norm(state.config.url)) return;
+    if (!state.data || !apiUrl() || !tokenSesion()) return;
     if (pullEnCurso) { pullPendiente = true; return; }
     const espera = PULL_MIN - (Date.now() - ultimoPull);
     if (espera > 0) {
@@ -1463,13 +1782,13 @@
       return;
     }
     clearTimeout(pullTimer);
-    leerDesdeSheets(state.config.url, state.config.token);
+    leerDesdeSheets(apiUrl(), tokenSesion());
   }
 
-  /** Lee el Google Sheet mediante JSONP (Apps Script no manda cabeceras CORS). */
+  /** Lee la pestaña de la cuenta por JSONP (Apps Script no manda cabeceras CORS). */
   function leerDesdeSheets(url, token) {
-    const destino = norm(url || state.config.url);
-    if (!destino || !state.data) return;
+    const destino = norm(url || apiUrl());
+    if (!destino || !token || !state.data) return;
     pullEnCurso = true;
     const cb = '__prevPull';
     let terminado = false;
@@ -1485,8 +1804,7 @@
     }
     window[cb] = function (data) { try { aplicarCambiosSheet(data); } finally { fin(true); } };
     const sep = destino.indexOf('?') >= 0 ? '&' : '?';
-    const src = destino + sep + 'token=' + encodeURIComponent(token || state.config.token || 'udes2026')
-      + '&hoja=' + encodeURIComponent(nombreHoja())
+    const src = destino + sep + 'accion=pull&token=' + encodeURIComponent(token)
       + '&callback=' + cb + '&t=' + Date.now();
     s.src = src;
     s.onerror = () => fin(false);
@@ -1495,6 +1813,7 @@
 
   /** Aplica al teléfono lo que cambiaron en el Sheet, incluso solo el color. */
   function aplicarCambiosSheet(data) {
+    if (data?.caducada) { sesionExpirada('Tu sesión expiró. Entra de nuevo.'); return; }
     if (!data || !data.ok) { if (data?.error) toast('Sheets: ' + data.error); return; }
     const j = jornada(); if (!j) return;
     if (!state.progress[j.id]) state.progress[j.id] = {};
@@ -1596,7 +1915,7 @@
       toast(cambios + ' cambio(s) traídos del Sheet');
     }
     const diag = data.ultimo;
-    if (diag && diag.ok === false) toast('Sheets rechazó el envío: ' + (diag.error || 'revisa la clave'));
+    if (diag && diag.ok === false) toast('Sheets rechazó el envío: ' + (diag.error || 'revisa la sesión'));
     else if (diag?.diag?.fallos?.length) toast('Sheets: ' + diag.diag.fallos[0]);
     escribir(K.sync, Object.assign({}, baseSync, { cambios: cambios, omitidos: omitidos }));
   }
@@ -1604,13 +1923,13 @@
   let syncEnCurso = false;
   /** Enviar + traer. Se usa al abrir, cada 2 min, al volver la señal y al pulsar el botón. */
   async function sincronizar(silent) {
-    const url = norm($('#cfgUrl')?.value || state.config.url);
+    const url = apiUrl();
     const out = $('#syncResult');
-    if (!url) { if (!silent) toast('Configura la URL del Web App'); return false; }
+    if (!url) { if (!silent) toast('Falta la URL del Web App'); return false; }
+    if (!tokenSesion()) { sesionExpirada('Entra de nuevo para sincronizar.'); return false; }
     if (syncEnCurso) return false;
     syncEnCurso = true;
     try {
-      const cfgToken = $('#cfgToken')?.value ?? state.config.token;
       const j = jornada(); if (!j) return false;
       const filas = filasCambiantes();
       const sinCambios = !pendientes().length && !filas.length;
@@ -1619,7 +1938,7 @@
       if (sinCambios) {
         escribir(K.sync, { hora: hora(), ok: true, cambios: 0, sinCambios: true, enviadas: 0 });
         solicitarPull();
-        if (!silent && out) out.textContent = 'Sin cambios nuevos. Consultando ' + nombreHoja() + '…';
+        if (!silent && out) out.textContent = 'Sin cambios nuevos. Consultando ' + hojaRemota() + '…';
         return true;
       }
 
@@ -1629,8 +1948,8 @@
         // Se envían solo los que cambiaron y en lotes de 40.
         const LOTE = 40;
         for (let i = 0; i < filas.length; i += LOTE) {
-          await postSheet(url, JSON.stringify({ token: cfgToken,
-            hoja: nombreHoja(), jornada: j.id, fecha: hora(),
+          await postSheet(url, JSON.stringify({ token: tokenSesion(),
+            hoja: hojaRemota(), jornada: j.id, fecha: hora(),
             tecnico: state.config.tecnico || j.tecnico || '', columnas: columnas(),
             total: items().length, modo: 'total', filas: filas.slice(i, i + LOTE) }), 15000);
         }
@@ -1649,7 +1968,7 @@
       // (como un azul nuevo) no deben depender de que la subida funcione.
       solicitarPull();
       if (!silent) {
-        if (out) out.textContent = msg + (ok ? '. Revisa la hoja ' + nombreHoja() + '.' : '.');
+        if (out) out.textContent = msg + (ok ? '. Revisa tu pestaña ' + hojaRemota() + '.' : '.');
         if (ok) { toast('Datos enviados y consultados'); vibrar(100); setTimeout(() => render(), 2500); }
       }
       return ok;
@@ -1658,12 +1977,12 @@
 
   let autoEnCurso = false;
   async function sincronizarAuto() {
-    if (autoEnCurso || !state.data) return;
+    if (autoEnCurso || !state.data || !state.sesion) return;
     autoEnCurso = true;
     try {
       const pendiente = leer(K.cargar, null);
-      if (pendiente && norm(state.config.url)) await subirCronograma(pendiente.hoja);
-      if (!norm(state.config.url)) return;
+      if (pendiente && apiUrl() && tokenSesion()) await subirCronograma(pendiente.hoja);
+      if (!apiUrl() || !tokenSesion()) return;
       await sincronizar(true);
     } finally { autoEnCurso = false; }
   }
@@ -1691,9 +2010,67 @@
     if (nav) { go('#/' + nav.dataset.nav); return; }
     if (e.target.closest('#btnBack')) { history.back(); return; }
     if (e.target.closest('#btnHelp')) { go('#/ayuda'); return; }
+    if (e.target.closest('#btnCuenta')) { go('#/cuenta'); return; }
     const b = e.target.closest('[data-act]'); if (!b) return;
     switch (b.dataset.act) {
       case 'go': go(b.dataset.hash); break;
+      case 'cambiar-url': state.mostrarUrl = true; render(); break;
+      case 'guardar-url': {
+        const u = norm($('#loginUrl')?.value);
+        if (!u) return toast('Pega la URL del Web App');
+        state.config.url = u;
+        state.mostrarUrl = false;
+        escribir(K.config, Object.assign({}, state.config, { url: u }));
+        toast('Servidor guardado'); render(); break;
+      }
+      case 'ver-pass': {
+        const inp = document.getElementById(b.dataset.target || '');
+        if (inp) inp.type = inp.type === 'password' ? 'text' : 'password';
+        break;
+      }
+      case 'entrar': await hacerLogin(); break;
+      case 'recuperar': await hacerRecuperar(); break;
+      case 'cambiar-pass': await hacerCambioPass(); break;
+      case 'logout': cerrarSesion('Sesión cerrada.'); break;
+      case 'admin-refrescar': state.adminUsuarios = null; state.adminIntentado = false; cargarAdmin(); break;
+      case 'admin-crear': {
+        const usuario = norm($('#nuUsuario')?.value).toLowerCase().replace(/\s+/g, '');
+        const nombre = norm($('#nuNombre')?.value);
+        const cedula = digitos($('#nuCedula')?.value);
+        const fecha = $('#nuFecha')?.value || '';
+        if (!usuario) return toast('Escribe el usuario');
+        if (!/^[a-z0-9._-]{3,30}$/.test(usuario)) return toast('Usuario: 3 a 30 letras, números, punto, guion o _');
+        if (cedula.length < 6) return toast('Escribe una cédula válida');
+        if (!fecha) return toast('Escribe la fecha de expedición');
+        if ((state.adminUsuarios || []).some((u) => u.usuario === usuario)) {
+          return toast('Ese usuario ya existe. Elige otro alias.');
+        }
+        await adminEnviar({ accion: 'admin_crear', usuario, nombre: nombre || usuario,
+          cedula, fecha, rol: $('#nuRol')?.value || 'user' },
+        'Usuario creado. Su contraseña inicial es la cédula.',
+        (lista) => lista.some((u) => u.usuario === usuario)
+          ? '' : 'No se creó la cuenta. Revisa la cédula y la fecha, o si el alias ya existe.');
+        break;
+      }
+      case 'admin-reset':
+        if (!confirm('¿Restablecer la contraseña de ' + b.dataset.usuario + ' a su cédula?')) break;
+        await adminEnviar({ accion: 'admin_reset', usuario: b.dataset.usuario },
+          'Contraseña restablecida a la cédula.',
+          (lista) => lista.some((u) => u.usuario === b.dataset.usuario)
+            ? '' : 'No se pudo restablecer: esa cuenta ya no existe.');
+        break;
+      case 'admin-toggle': {
+        const activar = b.dataset.activo !== '1';
+        await adminEnviar({ accion: 'admin_estado', usuario: b.dataset.usuario,
+          activo: activar ? '1' : '0' },
+        activar ? 'Usuario activado.' : 'Usuario desactivado.',
+        (lista) => {
+          const u = lista.find((x) => x.usuario === b.dataset.usuario);
+          if (!u) return 'No se pudo cambiar: esa cuenta ya no existe.';
+          return !!u.activo === activar ? '' : 'No se pudo cambiar el estado de la cuenta.';
+        });
+        break;
+      }
       case 'area': go('#/area/' + encodeURIComponent(b.dataset.id)); break;
       case 'equipo': state.seleccion = null; state.seleccionSerial = null;
         go('#/equipo/' + encodeURIComponent(b.dataset.serial)); break;
@@ -1760,8 +2137,10 @@
       case 'etiquetas': go('#/etiquetas'); break;
       case 'generar-etiquetas': generarEtiquetas(); break;
       case 'guardar-config':
-        state.config = { url: $('#cfgUrl').value, token: $('#cfgToken').value,
-          tecnico: $('#cfgTecnico').value, hoja: norm($('#cfgHoja')?.value || nombreHoja()) };
+        state.config = Object.assign({}, state.config, {
+          url: norm($('#cfgUrl')?.value || state.config.url),
+          tecnico: $('#cfgTecnico')?.value ?? state.config.tecnico,
+        });
         escribir(K.config, state.config); toast('Configuración guardada');
         await sincronizarAuto(); render(); break;
       case 'borrar-progreso':

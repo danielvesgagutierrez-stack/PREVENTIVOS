@@ -1,23 +1,37 @@
 /**
- * Backend de Preventivos UDES.
+ * Backend de Preventivos UDES - multiusuario.
  *
- * Al SUBIR el cronograma (modo: 'cargar'):
- *   - borra TODAS las hojas actuales del Google Sheet;
- *   - crea una sola hoja con el nombre de la hoja elegida en el Excel (2026-B, 2026-A...);
- *   - copia valores, colores de fondo, fuentes, combinaciones, anchos y altos;
- *   - aplica encima los estados ya registrados en la app.
+ * Un solo Google Sheet (el tuyo) contiene:
+ *   - `_USUARIOS`: registro privado de cuentas (oculto).
+ *   - Una pestaña por usuario, creada vacía al crear la cuenta.
  *
- * Después (modo: 'fila' / 'total') escribe solo las celdas de cada equipo,
- * sin crear hojas auxiliares ni "Informe".
+ * Cada persona entra con usuario + contraseña. La app nunca recibe el enlace
+ * del Sheet: todas las lecturas y escrituras pasan por esta Web App, que decide
+ * la pestaña según el token de sesión. Así nadie ve la información de otro.
+ *
+ * Al SUBIR su cronograma (modo: 'cargar') solo se reemplaza la pestaña de ESE
+ * usuario; las demás pestañas y `_USUARIOS` no se tocan.
  *
  * 1) Google Sheet → Extensiones → Apps Script → pega este código.
- * 2) Ejecuta setup() una vez y autoriza.
+ * 2) Ejecuta setup() una vez y autoriza. Lee el usuario `admin` y su clave
+ *    temporal en el registro de ejecución.
  * 3) Implementar > Nueva implementación > Aplicación web >
  *    Ejecutar como: Yo > Acceso: Cualquier persona con el enlace.
- * 4) Pega la URL en Datos en la app (clave: udes2026).
+ * 4) Pega la URL /exec en la constante URL_WEBAPP de app.js (o en Datos).
  */
-const TOKEN = 'udes2026';
-const VERSION = '2026-12-02a'; // se muestra en Datos para confirmar que está desplegado
+const VERSION = '2026-12-03c'; // se muestra en Datos para confirmar que está desplegado
+const HOJA_USUARIOS = '_USUARIOS';
+const SESION_DIAS = 90;
+const MAX_INTENTOS = 5;
+const BLOQUEO_MIN = 15;
+const PEPPER = 'udes-preventivos-2026';
+const USUARIOS_HEADERS = ['usuario', 'nombre', 'cedula', 'fecha_expedicion', 'rol', 'hoja',
+  'salt', 'pass', 'token_hash', 'token_exp', 'activo', 'intentos', 'bloqueado_hasta',
+  'creado', 'actualizado'];
+// Columnas (1-based) de la hoja _USUARIOS.
+const U = { usuario: 1, nombre: 2, cedula: 3, fecha: 4, rol: 5, hoja: 6, salt: 7,
+  pass: 8, tokenHash: 9, tokenExp: 10, activo: 11, intentos: 12, bloqueado: 13,
+  creado: 14, actualizado: 15 };
 let diagEscritura = { fallos: [] }; // se guarda en doPost y se lee desde la app
 const FONDOS = {
   OK: '#92D050',
@@ -91,7 +105,314 @@ const PATRONES = {
 function setup() {
   const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.create('Preventivos UDES');
   PropertiesService.getScriptProperties().setProperty('SHEET_ID', ss.getId());
-  return 'Listo. La app reemplazará el contenido por la hoja del cronograma. ' + ss.getUrl();
+  const h = hojaUsuarios_(ss);
+  const reg = buscarUsuario_(ss, 'admin');
+  if (reg) {
+    try { h.hideSheet(); } catch (err) {}
+    return 'Listo. Ya existe la cuenta admin. Si olvidaste su clave, ejecuta restablecerAdmin().\n' + ss.getUrl();
+  }
+  const clave = claveTemporal_();
+  const hoja = crearHojaUsuario_(ss, 'admin');
+  const salt = nuevoSalt_();
+  const ahora = new Date().toISOString();
+  h.appendRow(['admin', 'Administrador', '', '', 'admin', hoja, salt,
+    clavePass_(hash_(clave), salt), '', 0, 'SI', 0, 0, ahora, ahora]);
+  try { h.hideSheet(); } catch (err) {}
+  Logger.log('USUARIO: admin\nCLAVE TEMPORAL: ' + clave + '\nCámbiala al entrar en la app.');
+  return 'Listo. La pestaña _USUARIOS quedó creada y oculta.\n\n'
+    + 'USUARIO: admin\nCLAVE TEMPORAL: ' + clave + '\n\n'
+    + 'Entra a la app con esos datos y cambia la contraseña.\n'
+    + 'Los datos actuales del Sheet NO se borraron; cada usuario importa su propio Excel.\n'
+    + ss.getUrl();
+}
+
+/** Vuelve a generar la clave temporal del administrador (si la olvidó). */
+function restablecerAdmin() {
+  const ss = abrirSS_();
+  let reg = buscarUsuario_(ss, 'admin');
+  if (!reg) {
+    const h = hojaUsuarios_(ss);
+    const hoja = crearHojaUsuario_(ss, 'admin');
+    const salt = nuevoSalt_();
+    const ahora = new Date().toISOString();
+    const clave = claveTemporal_();
+    h.appendRow(['admin', 'Administrador', '', '', 'admin', hoja, salt,
+      clavePass_(hash_(clave), salt), '', 0, 'SI', 0, 0, ahora, ahora]);
+    Logger.log('USUARIO: admin\nCLAVE TEMPORAL: ' + clave);
+    return 'USUARIO: admin\nCLAVE TEMPORAL: ' + clave;
+  }
+  const clave = claveTemporal_();
+  const salt = nuevoSalt_();
+  guardarUsuario_(reg, { salt: salt, pass: clavePass_(hash_(clave), salt),
+    tokenHash: '', tokenExp: 0, intentos: 0, bloqueado: 0 });
+  Logger.log('USUARIO: admin\nCLAVE TEMPORAL: ' + clave);
+  return 'USUARIO: admin\nCLAVE TEMPORAL: ' + clave + '\nLas sesiones abiertas quedarán cerradas.';
+}
+
+/* ---------------- cuentas y sesiones ---------------- */
+
+function abrirSS_() {
+  const id = PropertiesService.getScriptProperties().getProperty('SHEET_ID');
+  if (!id) throw new Error('Ejecuta setup() primero');
+  return SpreadsheetApp.openById(id);
+}
+
+function normalizarAlias_(valor) {
+  return String(valor || '').trim().toLowerCase().replace(/\s+/g, '');
+}
+function soloDigitos_(valor) { return String(valor || '').replace(/\D/g, ''); }
+
+/** Acepta Date, 2026-09-15 o 15/09/2026 y devuelve siempre yyyy-MM-dd. */
+function normalizarFecha_(valor) {
+  if (valor instanceof Date) return Utilities.formatDate(valor, 'America/Bogota', 'yyyy-MM-dd');
+  const t = String(valor || '').trim();
+  let m = t.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (m) return m[1] + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[3]).slice(-2);
+  m = t.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
+  if (m) return m[3] + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[1]).slice(-2);
+  return t;
+}
+
+function hash_(texto) {
+  const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,
+    String(texto), Utilities.Charset.UTF_8);
+  return bytes.map(function (b) {
+    const n = (b < 0 ? b + 256 : b).toString(16);
+    return n.length === 1 ? '0' + n : n;
+  }).join('');
+}
+function nuevoSalt_() { return Utilities.getUuid().replace(/-/g, ''); }
+function clavePass_(passHash, salt) { return hash_(salt + ':' + String(passHash || '') + ':' + PEPPER); }
+function claveTemporal_() {
+  const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const u = Utilities.getUuid().replace(/-/g, '').toUpperCase();
+  let s = '';
+  for (let i = 0; i < 8; i++) s += abc.charAt(parseInt(u.charAt(i), 16) % abc.length);
+  return 'UDES-' + s;
+}
+
+function hojaUsuarios_(ss) {
+  let h = ss.getSheetByName(HOJA_USUARIOS);
+  if (!h) {
+    h = ss.insertSheet(HOJA_USUARIOS);
+    h.getRange(1, 1, 1, USUARIOS_HEADERS.length).setValues([USUARIOS_HEADERS])
+      .setFontWeight('bold').setBackground('#0f766e').setFontColor('#ffffff');
+  } else if (h.getLastRow() === 0) {
+    h.getRange(1, 1, 1, USUARIOS_HEADERS.length).setValues([USUARIOS_HEADERS])
+      .setFontWeight('bold').setBackground('#0f766e').setFontColor('#ffffff');
+  }
+  return h;
+}
+
+function usuarios_(ss) {
+  const h = hojaUsuarios_(ss);
+  const n = h.getLastRow() - 1;
+  if (n < 1) return [];
+  return h.getRange(2, 1, n, USUARIOS_HEADERS.length).getValues()
+    .map(function (fila, i) {
+      return { fila: i + 2, hojaH: h, datos: {
+        usuario: String(fila[U.usuario - 1] || '').toLowerCase(),
+        nombre: String(fila[U.nombre - 1] || ''),
+        cedula: soloDigitos_(fila[U.cedula - 1]),
+        fecha: normalizarFecha_(fila[U.fecha - 1]),
+        rol: String(fila[U.rol - 1] || 'user'),
+        hoja: String(fila[U.hoja - 1] || ''),
+        salt: String(fila[U.salt - 1] || ''),
+        pass: String(fila[U.pass - 1] || ''),
+        tokenHash: String(fila[U.tokenHash - 1] || ''),
+        tokenExp: Number(fila[U.tokenExp - 1] || 0),
+        activo: String(fila[U.activo - 1] || 'SI').toUpperCase(),
+        intentos: Number(fila[U.intentos - 1] || 0),
+        bloqueado: Number(fila[U.bloqueado - 1] || 0),
+      } };
+    });
+}
+
+function buscarUsuario_(ss, alias) {
+  const u = normalizarAlias_(alias);
+  if (!u) return null;
+  const lista = usuarios_(ss);
+  for (let i = 0; i < lista.length; i++) if (lista[i].datos.usuario === u) return lista[i];
+  return null;
+}
+
+function guardarUsuario_(reg, cambios) {
+  const campos = { salt: U.salt, pass: U.pass, tokenHash: U.tokenHash, tokenExp: U.tokenExp,
+    activo: U.activo, intentos: U.intentos, bloqueado: U.bloqueado };
+  Object.keys(cambios).forEach(function (k) {
+    if (!campos[k]) return;
+    reg.hojaH.getRange(reg.fila, campos[k]).setValue(cambios[k]);
+  });
+  reg.hojaH.getRange(reg.fila, U.actualizado).setValue(new Date().toISOString());
+  Object.keys(cambios).forEach(function (k) { reg.datos[k] = cambios[k]; });
+}
+
+function crearHojaUsuario_(ss, alias) {
+  const limpio = String(alias || 'usuario').replace(/[\\/?*\[\]:]/g, '').slice(0, 80) || 'usuario';
+  let nombre = limpio, n = 2;
+  while (ss.getSheetByName(nombre)) nombre = limpio + '-' + (n++);
+  ss.insertSheet(nombre);
+  return nombre;
+}
+
+function nuevoToken_(reg) {
+  const token = (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, '');
+  guardarUsuario_(reg, { tokenHash: hash_(token),
+    tokenExp: Date.now() + SESION_DIAS * 24 * 60 * 60 * 1000 });
+  return token;
+}
+
+/** Devuelve {ss, reg, datos} para un token válido, o null. */
+function sesionDeToken_(token) {
+  if (!token) return null;
+  let ss;
+  try { ss = abrirSS_(); } catch (err) { return null; }
+  const h = hash_(token);
+  const lista = usuarios_(ss);
+  for (let i = 0; i < lista.length; i++) {
+    const reg = lista[i];
+    if (!reg.datos.tokenHash || reg.datos.tokenHash !== h) continue;
+    if (!reg.datos.tokenExp || reg.datos.tokenExp < Date.now()) return null;
+    if (reg.datos.activo !== 'SI') return null;
+    return { ss: ss, reg: reg, datos: reg.datos };
+  }
+  return null;
+}
+
+function datosSesion_(reg) {
+  return { usuario: reg.datos.usuario, nombre: reg.datos.nombre, rol: reg.datos.rol,
+    hoja: reg.datos.hoja };
+}
+
+function falloIntento_(reg, mensaje) {
+  const n = reg.datos.intentos + 1;
+  if (n >= MAX_INTENTOS) {
+    guardarUsuario_(reg, { intentos: 0, bloqueado: Date.now() + BLOQUEO_MIN * 60000 });
+    return { ok: false, error: 'Demasiados intentos. Espera ' + BLOQUEO_MIN
+      + ' minutos o pide al administrador que restablezca tu contraseña.' };
+  }
+  guardarUsuario_(reg, { intentos: n });
+  return { ok: false, error: mensaje + ' (' + (MAX_INTENTOS - n) + ' intento(s) restantes)' };
+}
+
+function login_(p) {
+  const ss = abrirSS_();
+  const reg = buscarUsuario_(ss, p.usuario);
+  if (!reg) return { ok: false, error: 'Usuario o contraseña incorrectos' };
+  if (reg.datos.activo !== 'SI') return { ok: false, error: 'Cuenta desactivada. Contacta al administrador.' };
+  if (reg.datos.bloqueado > Date.now()) {
+    const min = Math.ceil((reg.datos.bloqueado - Date.now()) / 60000);
+    return { ok: false, error: 'Cuenta bloqueada por intentos fallidos. Espera ' + min + ' minuto(s).' };
+  }
+  if (!p.pass || clavePass_(p.pass, reg.datos.salt) !== reg.datos.pass) {
+    return falloIntento_(reg, 'Usuario o contraseña incorrectos');
+  }
+  guardarUsuario_(reg, { intentos: 0, bloqueado: 0 });
+  const token = nuevoToken_(reg);
+  return Object.assign({ ok: true, token: token }, datosSesion_(reg));
+}
+
+function recuperar_(p) {
+  const ss = abrirSS_();
+  const reg = buscarUsuario_(ss, p.usuario);
+  const generico = { ok: false, error: 'Los datos no coinciden con la cuenta.' };
+  if (!reg) return generico;
+  if (reg.datos.rol === 'admin') {
+    return { ok: false, error: 'La cuenta admin se restablece desde Apps Script con restablecerAdmin().' };
+  }
+  if (reg.datos.activo !== 'SI') return { ok: false, error: 'Cuenta desactivada. Contacta al administrador.' };
+  if (reg.datos.bloqueado > Date.now()) {
+    const min = Math.ceil((reg.datos.bloqueado - Date.now()) / 60000);
+    return { ok: false, error: 'Cuenta bloqueada. Espera ' + min + ' minuto(s).' };
+  }
+  const cedulaOk = soloDigitos_(p.cedula) && soloDigitos_(p.cedula) === reg.datos.cedula;
+  const fechaOk = normalizarFecha_(p.fecha) && normalizarFecha_(p.fecha) === reg.datos.fecha;
+  if (!cedulaOk || !fechaOk) return falloIntento_(reg, 'Los datos no coinciden con la cuenta');
+  if (!p.pass) return { ok: false, error: 'Escribe la nueva contraseña' };
+  const salt = nuevoSalt_();
+  guardarUsuario_(reg, { salt: salt, pass: clavePass_(p.pass, salt),
+    intentos: 0, bloqueado: 0, tokenHash: '', tokenExp: 0 });
+  return { ok: true, mensaje: 'Contraseña actualizada. Ya puedes entrar.' };
+}
+
+function cambiarPass_(ses, p) {
+  if (!p.actual || clavePass_(p.actual, ses.reg.datos.salt) !== ses.reg.datos.pass) {
+    return { ok: false, error: 'La contraseña actual no es correcta' };
+  }
+  if (!p.pass) return { ok: false, error: 'Escribe la nueva contraseña' };
+  const salt = nuevoSalt_();
+  guardarUsuario_(ses.reg, { salt: salt, pass: clavePass_(p.pass, salt),
+    tokenHash: '', tokenExp: 0 });
+  return { ok: true, relogin: true, mensaje: 'Contraseña cambiada. Entra de nuevo.' };
+}
+
+function cerrarSesion_(ses) {
+  guardarUsuario_(ses.reg, { tokenHash: '', tokenExp: 0 });
+  return { ok: true };
+}
+
+function accionAdmin_(ses, p, accion) {
+  if (ses.datos.rol !== 'admin') return { ok: false, error: 'Solo el administrador puede hacer esto' };
+  const ss = ses.ss;
+  if (accion === 'admin_usuarios') {
+    return { ok: true, usuarios: usuarios_(ss).map(function (r) {
+      return { usuario: r.datos.usuario, nombre: r.datos.nombre, rol: r.datos.rol,
+        hoja: r.datos.hoja, activo: r.datos.activo === 'SI',
+        bloqueado: r.datos.bloqueado > Date.now(),
+        cedula: r.datos.cedula ? '••••' + r.datos.cedula.slice(-4) : '—' };
+    }) };
+  }
+  if (accion === 'admin_crear') return crearUsuario_(ss, p);
+  if (accion === 'admin_reset') return resetUsuario_(ss, p);
+  if (accion === 'admin_estado') return estadoUsuario_(ses, ss, p);
+  return { ok: false, error: 'Acción no reconocida' };
+}
+
+function crearUsuario_(ss, p) {
+  const alias = normalizarAlias_(p.usuario);
+  if (!/^[a-z0-9._-]{3,30}$/.test(alias)) {
+    return { ok: false, error: 'El usuario debe tener 3 a 30 caracteres: letras, números, punto, guion o _' };
+  }
+  if (buscarUsuario_(ss, alias)) return { ok: false, error: 'Ese usuario ya existe' };
+  const cedula = soloDigitos_(p.cedula);
+  if (cedula.length < 6) return { ok: false, error: 'Escribe una cédula válida' };
+  const fecha = normalizarFecha_(p.fecha);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) return { ok: false, error: 'Escribe la fecha de expedición' };
+  const rol = String(p.rol || 'user') === 'admin' ? 'admin' : 'user';
+  const hoja = crearHojaUsuario_(ss, alias);
+  const salt = nuevoSalt_();
+  const ahora = new Date().toISOString();
+  hojaUsuarios_(ss).appendRow([alias, String(p.nombre || alias), cedula, fecha, rol, hoja,
+    salt, clavePass_(hash_(cedula), salt), '', 0, 'SI', 0, 0, ahora, ahora]);
+  return { ok: true, usuario: alias, nombre: String(p.nombre || alias), hoja: hoja,
+    rol: rol, claveInicial: cedula,
+    mensaje: 'Usuario creado. Su contraseña inicial es la cédula.' };
+}
+
+function resetUsuario_(ss, p) {
+  const reg = buscarUsuario_(ss, p.usuario);
+  if (!reg) return { ok: false, error: 'Ese usuario no existe' };
+  const salt = nuevoSalt_();
+  if (p.pass) {
+    guardarUsuario_(reg, { salt: salt, pass: clavePass_(p.pass, salt),
+      intentos: 0, bloqueado: 0, tokenHash: '', tokenExp: 0 });
+    return { ok: true, usuario: reg.datos.usuario, mensaje: 'Contraseña restablecida.' };
+  }
+  if (!reg.datos.cedula) return { ok: false, error: 'La cuenta no tiene cédula registrada. Escribe una contraseña nueva.' };
+  guardarUsuario_(reg, { salt: salt, pass: clavePass_(hash_(reg.datos.cedula), salt),
+    intentos: 0, bloqueado: 0, tokenHash: '', tokenExp: 0 });
+  return { ok: true, usuario: reg.datos.usuario, claveInicial: reg.datos.cedula,
+    mensaje: 'Contraseña restablecida a la cédula.' };
+}
+
+function estadoUsuario_(ses, ss, p) {
+  const reg = buscarUsuario_(ss, p.usuario);
+  if (!reg) return { ok: false, error: 'Ese usuario no existe' };
+  if (reg.datos.usuario === ses.datos.usuario) return { ok: false, error: 'No puedes desactivar tu propia cuenta' };
+  const activo = String(p.activo) === '1' || String(p.activo).toLowerCase() === 'true' ? 'SI' : 'NO';
+  guardarUsuario_(reg, activo === 'SI' ? { activo: 'SI', intentos: 0, bloqueado: 0 }
+    : { activo: 'NO', tokenHash: '', tokenExp: 0 });
+  return { ok: true, usuario: reg.datos.usuario, activo: activo === 'SI' };
 }
 
 function respuesta(obj) {
@@ -103,10 +424,11 @@ function jsonp(callback, obj) {
     .setMimeType(ContentService.MimeType.JAVASCRIPT);
 }
 
-/** Guarda el resultado del último envío para que la app pueda leerlo por JSONP. */
-function guardarDiag(obj) {
+/** Guarda el resultado del último envío de ESE usuario (no se mezcla con otros). */
+function guardarDiag(obj, usuario) {
   try {
-    PropertiesService.getScriptProperties().setProperty('DIAG', JSON.stringify(
+    const clave = 'DIAG_' + (normalizarAlias_(usuario) || 'global');
+    PropertiesService.getScriptProperties().setProperty(clave, JSON.stringify(
       Object.assign({ hora: new Date().toISOString(), version: VERSION }, obj)));
   } catch (err) {}
 }
@@ -114,49 +436,62 @@ function guardarDiag(obj) {
 function doPost(e) {
   try {
     const data = JSON.parse(e.postData.contents);
-    if (data.token !== TOKEN) return respuesta({ ok: false, error: 'Clave inválida' });
-    const id = PropertiesService.getScriptProperties().getProperty('SHEET_ID');
-    if (!id) return respuesta({ ok: false, error: 'Ejecuta setup() primero' });
-    const ss = SpreadsheetApp.openById(id);
+    const ses = sesionDeToken_(data.token);
+    if (!ses) return respuesta({ ok: false, caducada: true, error: 'Sesión expirada' });
+    const ss = ses.ss;
     const lock = LockService.getScriptLock();
     lock.waitLock(30000);
     let res;
     try {
-      if (data.modo === 'cargar') res = cargarCronograma(ss, data);
-      else res = escribirEstados(ss, data);
+      // Las acciones del panel admin también escriben: van por POST para no
+      // dejar cédula ni contraseñas en la URL de una petición GET.
+      if (String(data.accion || '').indexOf('admin_') === 0) {
+        res = accionAdmin_(ses, data, String(data.accion));
+      } else if (data.modo === 'cargar') {
+        res = cargarCronograma(ss, data, ses);
+      } else {
+        res = escribirEstados(ss, data, ses);
+      }
     } finally {
       lock.releaseLock();
     }
+    if (String(data.accion || '').indexOf('admin_') === 0) return respuesta(res);
     guardarDiag(Object.assign({ ok: res.ok !== false, modo: data.modo,
-      hoja: data.hoja || '', id: String(id).slice(0, 6) + '…' + String(id).slice(-4),
-      recibidas: (data.filas || []).length }, res, { diag: diagEscritura }));
+      hoja: ses.datos.hoja || '', id: String(ss.getId()).slice(0, 6) + '…' + String(ss.getId()).slice(-4),
+      recibidas: (data.filas || []).length }, res, { diag: diagEscritura }), ses.datos.usuario);
     return respuesta(res);
   } catch (err) {
     try { LockService.getScriptLock().releaseLock(); } catch (_) {}
-    guardarDiag({ ok: false, error: String(err), diag: diagEscritura });
     return respuesta({ ok: false, error: String(err) });
   }
 }
 
-/** Reemplaza por completo el spreadsheet con la hoja tal cual la subió el usuario. */
-function cargarCronograma(ss, data) {
-  const nombre = String(data.hoja || '').trim() || 'Cronograma';
-  // Si ya existe una hoja con ese nombre, le cambiamos el nombre para poder borrarla.
-  ss.getSheets().forEach(function (h, i) {
-    if (h.getName() === nombre) {
-      try { h.setName('__vieja_' + Date.now() + '_' + i); } catch (err) {}
-    }
-  });
-  const hoja = ss.insertSheet(nombre);
-  // Borra TODAS las demás: no quedan hojas viejas ni auxiliares.
-  ss.getSheets().slice().forEach(function (h) {
-    if (h.getSheetId() !== hoja.getSheetId()) {
-      try { ss.deleteSheet(h); } catch (err) {}
-    }
-  });
-
+/** Reemplaza SOLO la pestaña de este usuario con la hoja del Excel que subió. */
+function cargarCronograma(ss, data, ses) {
+  const nombre = String(ses && ses.datos && ses.datos.hoja || '').trim();
+  if (!nombre || nombre === HOJA_USUARIOS) {
+    return { ok: false, error: 'Tu cuenta no tiene una hoja asignada. Pide al administrador que la cree.' };
+  }
   const valores = data.valores || [];
   if (!valores.length) return { ok: false, error: 'El Excel no trae filas' };
+
+  // Solo se reemplaza la pestaña de este usuario. Las demás cuentas y
+  // _USUARIOS quedan intactas. Primero se renombra la vieja como respaldo:
+  // si falla la creación de la nueva, se restaura y no se pierden datos.
+  const vieja = ss.getSheetByName(nombre);
+  let respaldo = '';
+  if (vieja) {
+    respaldo = ('~respaldo-' + nombre + '-' + Date.now()).slice(0, 99);
+    try { vieja.setName(respaldo); } catch (err) { respaldo = ''; }
+  }
+  let hoja;
+  try { hoja = ss.insertSheet(nombre); }
+  catch (err) {
+    if (vieja && respaldo) { try { vieja.setName(nombre); } catch (_) {} }
+    return { ok: false, error: 'No se pudo crear tu pestaña "' + nombre + '": ' + String(err) };
+  }
+  if (vieja) { try { ss.deleteSheet(vieja); } catch (err) {} }
+
   const nFil = valores.length;
   let nCol = 1;
   valores.forEach(function (f) { if (f.length > nCol) nCol = f.length; });
@@ -240,14 +575,13 @@ function esOscuro(hex) {
   return (r * 299 + g * 587 + b * 114) / 1000 < 140;
 }
 
-/** Escribe los resultados por equipo en la hoja indicada, sin hojas auxiliares. */
-function escribirEstados(ss, data) {
-  const nombre = String(data.hoja || '').trim();
-  const hoja = ss.getSheetByName(nombre);
-  // NUNCA crear hojas aquí: si el nombre no coincide, la app escribiría en una
-  // hoja nueva y parecería que no pasa nada. Mejor avisar con el nombre exacto.
-  if (!hoja) return { ok: false, error: 'No existe la hoja "' + nombre + '". Sube el cronograma o corrige el nombre en Datos.',
-    hojas: ss.getSheets().map(function (h) { return h.getName(); }) };
+/** Escribe los resultados por equipo en la hoja del usuario de la sesión. */
+function escribirEstados(ss, data, ses) {
+  const nombre = String(ses && ses.datos && ses.datos.hoja || '').trim();
+  const hoja = nombre ? ss.getSheetByName(nombre) : null;
+  // NUNCA crear hojas aquí ni aceptar el nombre que manda la app: la pestaña
+  // sale del registro de usuarios, así nadie puede escribir en la de otro.
+  if (!hoja) return { ok: false, error: 'Tu pestaña no existe. Vuelve a subir tu cronograma desde la app.' };
   const aplicadas = aplicarEstados(hoja, data.filas || [], data.columnas);
   return { ok: true, hoja: hoja.getName(), modo: data.modo || 'fila',
     recibidas: (data.filas || []).length, escritas: aplicadas };
@@ -523,76 +857,94 @@ function detectarColumnas(hoja, datos) {
   };
 }
 
-/** Lectura para la app mediante JSONP (Apps Script no envía CORS). */
+/** Punto de entrada JSONP: login, recuperación, panel admin y lectura del Sheet. */
 function doGet(e) {
   const p = e.parameter || {};
   const cb = /^[A-Za-z_$][\w$]*$/.test(String(p.callback || '')) ? String(p.callback) : 'prevPull';
   try {
-    if (p.token !== TOKEN) return jsonp(cb, { ok: false, error: 'Clave inválida' });
-    const id = PropertiesService.getScriptProperties().getProperty('SHEET_ID');
-    if (!id) return jsonp(cb, { ok: false, error: 'Ejecuta setup() primero' });
-    const ss = SpreadsheetApp.openById(id);
-    const nombre = String(p.hoja || '').trim();
-    const hoja = ss.getSheetByName(nombre);
-    if (!hoja) return jsonp(cb, { ok: false, error: 'No existe la hoja ' + nombre });
+    const accion = String(p.accion || 'pull');
+    if (accion === 'ping') return jsonp(cb, { ok: true, version: VERSION });
+    if (accion === 'login') return jsonp(cb, login_(p));
+    if (accion === 'recuperar') return jsonp(cb, recuperar_(p));
 
-    const col = detectarColumnas(hoja, null);
-    const ultima = hoja.getLastRow();
-    const filas = [];
-    if (ultima > col.filaEncabezado) {
-      const ancho = Math.max(hoja.getLastColumn(), 12);
-      const rango = hoja.getRange(col.filaEncabezado + 1, 1, ultima - col.filaEncabezado, ancho);
-      const vals = rango.getValues();
-      const fondos = rango.getBackgrounds();
-      let ed = '', pi = '', of = '';
-      for (let i = 0; i < vals.length; i++) {
-        // Las columnas de área suelen venir combinadas: el valor solo está en
-        // la primera fila. Se rellena hacia abajo para ubicar altas nuevas.
-        if (String(vals[i][col.edificio - 1] || '').trim()) ed = String(vals[i][col.edificio - 1]).trim();
-        if (String(vals[i][col.piso - 1] || '').trim()) pi = String(vals[i][col.piso - 1]).trim();
-        if (String(vals[i][col.oficina - 1] || '').trim()) of = String(vals[i][col.oficina - 1]).trim();
-        const serial = String(vals[i][col.serial - 1] || '').trim();
-        if (!serial) continue;
-        const estado = estadoDeColor(fondos[i][col.serial - 1]);
-        const fechaRaw = vals[i][col.ejecutada - 1];
-        const fecha = fechaRaw instanceof Date
-          ? Utilities.formatDate(fechaRaw, 'America/Bogota', 'yyyy-MM-dd HH:mm')
-          : String(fechaRaw || '');
-        const horasTexto = String(vals[i][col.duracion - 1] || '');
-        const observaciones = String(vals[i][col.observaciones - 1] || '');
-        // Se envían cambios de color aunque no traigan fecha/observaciones.
-        // Si el usuario quitó el color (blanco/sin estado) pero la fila tiene
-        // datos de ejecución, la mandamos como PENDIENTE para que la app la
-        // desmarque y no la cuente.
-        const serialEquipo = col.serialEquipo ? String(vals[i][col.serialEquipo - 1] || '') : '';
-        const teniaDatos = !!(fecha || horasTexto || observaciones || String(vals[i][col.tecnico - 1] || '').trim() || serialEquipo);
-        const filaSheet = col.filaEncabezado + 1 + i;
-        if (!estado || estado === 'PENDIENTE') {
-          if (teniaDatos) filas.push({ serial: serial, serialEquipo: serialEquipo, estado: 'PENDIENTE', edificio: ed, piso: pi, oficina: of, fila: filaSheet, tipo: String(vals[i][col.tipo - 1] || ''), fecha: fecha, tecnico: String(vals[i][col.tecnico - 1] || ''), semestre: String(vals[i][col.semestre - 1] || ''), horasTexto: horasTexto, observaciones: observaciones });
-          continue;
-        }
-        filas.push({
-          serial: serial,
-          serialEquipo: serialEquipo,
-          estado: estado,
-          edificio: ed,
-          piso: pi,
-          oficina: of,
-          fila: filaSheet,
-          tipo: String(vals[i][col.tipo - 1] || ''),
-          fecha: fecha,
-          tecnico: String(vals[i][col.tecnico - 1] || ''),
-          semestre: String(vals[i][col.semestre - 1] || ''),
-          horasTexto: horasTexto,
-          observaciones: observaciones,
-        });
-      }
-    }
-    let ultimo = null;
-    try { ultimo = JSON.parse(PropertiesService.getScriptProperties().getProperty('DIAG') || 'null'); } catch (err) {}
-    return jsonp(cb, { ok: true, version: VERSION, ultimo: ultimo,
-      hoja: nombre, columnas: col, filas: filas, generado: new Date().toISOString() });
+    const ses = sesionDeToken_(p.token);
+    if (!ses) return jsonp(cb, { ok: false, caducada: true, error: 'Sesión expirada. Entra de nuevo.' });
+
+    if (accion === 'cambiar') return jsonp(cb, cambiarPass_(ses, p));
+    if (accion === 'logout') return jsonp(cb, cerrarSesion_(ses));
+    if (accion.indexOf('admin_') === 0) return jsonp(cb, accionAdmin_(ses, p, accion));
+    return jsonp(cb, pullDatos_(ses, p));
   } catch (err) {
     return jsonp(cb, { ok: false, error: String(err) });
   }
+}
+
+/** Lee SOLO la pestaña del usuario dueño del token. */
+function pullDatos_(ses, p) {
+  const nombre = String(ses.datos.hoja || '').trim();
+  const hoja = nombre ? ses.ss.getSheetByName(nombre) : null;
+  if (!hoja) return { ok: false, error: 'Tu pestaña no existe. Vuelve a subir tu cronograma desde la app.' };
+  if (hoja.getLastRow() < 1) {
+    return { ok: true, version: VERSION, hoja: nombre, columnas: null, filas: [],
+      vacia: true, generado: new Date().toISOString() };
+  }
+  const col = detectarColumnas(hoja, null);
+  const ultima = hoja.getLastRow();
+  const filas = [];
+  if (ultima > col.filaEncabezado) {
+    const ancho = Math.max(hoja.getLastColumn(), 12);
+    const rango = hoja.getRange(col.filaEncabezado + 1, 1, ultima - col.filaEncabezado, ancho);
+    const vals = rango.getValues();
+    const fondos = rango.getBackgrounds();
+    let ed = '', pi = '', of = '';
+    for (let i = 0; i < vals.length; i++) {
+      // Las columnas de área suelen venir combinadas: el valor solo está en
+      // la primera fila. Se rellena hacia abajo para ubicar altas nuevas.
+      if (String(vals[i][col.edificio - 1] || '').trim()) ed = String(vals[i][col.edificio - 1]).trim();
+      if (String(vals[i][col.piso - 1] || '').trim()) pi = String(vals[i][col.piso - 1]).trim();
+      if (String(vals[i][col.oficina - 1] || '').trim()) of = String(vals[i][col.oficina - 1]).trim();
+      const serial = String(vals[i][col.serial - 1] || '').trim();
+      if (!serial) continue;
+      const estado = estadoDeColor(fondos[i][col.serial - 1]);
+      const fechaRaw = vals[i][col.ejecutada - 1];
+      const fecha = fechaRaw instanceof Date
+        ? Utilities.formatDate(fechaRaw, 'America/Bogota', 'yyyy-MM-dd HH:mm')
+        : String(fechaRaw || '');
+      const horasTexto = String(vals[i][col.duracion - 1] || '');
+      const observaciones = String(vals[i][col.observaciones - 1] || '');
+      // Se envían cambios de color aunque no traigan fecha/observaciones.
+      // Si el usuario quitó el color (blanco/sin estado) pero la fila tiene
+      // datos de ejecución, la mandamos como PENDIENTE para que la app la
+      // desmarque y no la cuente.
+      const serialEquipo = col.serialEquipo ? String(vals[i][col.serialEquipo - 1] || '') : '';
+      const teniaDatos = !!(fecha || horasTexto || observaciones || String(vals[i][col.tecnico - 1] || '').trim() || serialEquipo);
+      const filaSheet = col.filaEncabezado + 1 + i;
+      if (!estado || estado === 'PENDIENTE') {
+        if (teniaDatos) filas.push({ serial: serial, serialEquipo: serialEquipo, estado: 'PENDIENTE', edificio: ed, piso: pi, oficina: of, fila: filaSheet, tipo: String(vals[i][col.tipo - 1] || ''), fecha: fecha, tecnico: String(vals[i][col.tecnico - 1] || ''), semestre: String(vals[i][col.semestre - 1] || ''), horasTexto: horasTexto, observaciones: observaciones });
+        continue;
+      }
+      filas.push({
+        serial: serial,
+        serialEquipo: serialEquipo,
+        estado: estado,
+        edificio: ed,
+        piso: pi,
+        oficina: of,
+        fila: filaSheet,
+        tipo: String(vals[i][col.tipo - 1] || ''),
+        fecha: fecha,
+        tecnico: String(vals[i][col.tecnico - 1] || ''),
+        semestre: String(vals[i][col.semestre - 1] || ''),
+        horasTexto: horasTexto,
+        observaciones: observaciones,
+      });
+    }
+  }
+  let ultimo = null;
+  try {
+    ultimo = JSON.parse(PropertiesService.getScriptProperties()
+      .getProperty('DIAG_' + normalizarAlias_(ses.datos.usuario)) || 'null');
+  } catch (err) {}
+  return { ok: true, version: VERSION, ultimo: ultimo,
+    hoja: nombre, columnas: col, filas: filas, generado: new Date().toISOString() };
 }
