@@ -15,7 +15,7 @@
   // Ejemplo: const URL_WEBAPP = 'https://script.google.com/macros/s/XXXX/exec';
   // Si esta URL está puesta, los usuarios solo abren la app y entran con su
   // usuario y contraseña: nunca ven ni escriben la URL.
-  const URL_WEBAPP = '';
+  const URL_WEBAPP = 'https://script.google.com/macros/s/AKfycbzdxi22mzMLW9FxFDy2FtvoAXetAKuI-wlpz6YiegE_ETEe-1ZGnH2Mvr8ncMKnNU21EQ/exec';
   const K_BASE = {
     data: 'prev_dataset_v5',
     progress: 'prev_progress_v5',
