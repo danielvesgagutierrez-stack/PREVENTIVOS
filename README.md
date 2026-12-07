@@ -114,9 +114,17 @@ Todo queda guardado en el teléfono; sincroniza cuando tengas internet si config
    ```
    Anótala. Si la olvidas, ejecuta `restablecerAdmin()` y copia la nueva (cierra las sesiones abiertas).
 5. **Implementar → Nueva implementación → Aplicación web**. Ejecutar como: **Yo**. Acceso: **Cualquier persona con el enlace**. Copia la URL `https://script.google.com/macros/s/.../exec`.
-6. En la app, pega esa URL en **URL del Web App → Guardar servidor** y entra con `admin` + la clave temporal. La URL queda guardada en el teléfono.
+6. Antes de compilar/entregar la APK, abre `app.js` y pega esa URL en la constante `URL_WEBAPP` (arriba del archivo):
 
-> Para que los usuarios no tengan que escribir la URL, el admin puede dejarla fija en la constante `URL_WEBAPP` de `app.js` **antes de compilar la APK**. Si no, se la escribe una vez en el teléfono de cada persona. La URL y el Apps Script solo los toca el admin.
+   ```js
+   const URL_WEBAPP = 'https://script.google.com/macros/s/AQUI_VA_TU_URL/exec';
+   ```
+
+   Guarda el archivo y compila la APK. **Con esto los usuarios no escriben ninguna URL**: instalan, abren y entran con su usuario y contraseña. Si `URL_WEBAPP` queda vacía, el flujo de GitHub **no compila la APK** y muestra este mismo paso como error, para que no se entregue una app que pida la URL.
+
+> **Importante:** si la APK ya trae `URL_WEBAPP` configurada, el usuario final solo instala, abre y entra. La URL solo la ve el administrador. Si algún día hay que cambiarla sin compilar otra APK, el admin entra a **Mi cuenta → Datos** y la edita allí. Para evitar tener que hacerlo, cuando actualices Apps Script usa **Implementar → Gestionar implementaciones → Editar (lápiz) → Nueva versión**: así la URL `/exec` no cambia.
+
+> **Si la URL fija quedó mal (solo admin):** en el login toca **5 veces seguidas** el texto de la versión, al pie de la pantalla. Aparece el campo para corregir el servidor. Los usuarios normales nunca ven ese campo.
 
 ### Crear las cuentas (panel del administrador)
 
@@ -130,7 +138,7 @@ En la app entra con `admin` → botón de cuenta (arriba a la derecha) → **Adm
 
 ### Primer uso de cada usuario
 
-1. Instala la APK. Si la URL no viene fija, el admin la escribe una vez en el teléfono.
+1. Instala la APK. Si la URL quedó fija en `app.js`, **no tiene que escribir nada**: abre la app y pasa directo al login.
 2. Entra con su alias y su cédula como contraseña → cámbiala.
 3. **Subir cronograma** → elige su Excel y la hoja del mantenimiento (ej. `2026-B`). El archivo queda guardado en el teléfono para generar el informe final.
 4. Trabaja normal: escanear, registrar, sincronizar e informe. Todo va a **su pestaña** del Sheet del admin.
@@ -212,7 +220,7 @@ El APK trae la app completa dentro (no depende de internet), usa la cámara y gu
 El sello aparece en **Inicio**, justo debajo del nombre del archivo, y también en **Datos → Diagnóstico**. Debe aparecer algo como:
 
 ```
-App instalada: 2026-12-03-v41 · a1b2c3d · 2026-12-03T11:47Z
+App instalada: 2026-12-03-v43 · a1b2c3d · 2026-12-03T11:47Z
 ```
 
 El texto después del `·` es el **commit de GitHub con el que se compiló**. Si dice `local` o un commit anterior, el celular todavía tiene la APK vieja o el navegador sirvió una copia en caché. En ese caso toca **↻ Forzar actualización (borrar caché y recargar)** y reinstala el APK.

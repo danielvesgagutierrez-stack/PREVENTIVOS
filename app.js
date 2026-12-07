@@ -9,9 +9,12 @@
   // Las claves cambian con cada versión: Android conserva localStorage al
   // actualizar la APK, así que los datos viejos quedan guardados pero la app
   // nueva arranca limpia y cada usuario carga e importa su propio cronograma.
-  const APP_VERSION = '2026-12-03-v41';
-  // Pega aquí la URL /exec de la Web App de Apps Script para que los usuarios
-  // no tengan que configurarla. Si se deja vacía, se puede pegar en el login.
+  const APP_VERSION = '2026-12-03-v43';
+  // ══════════ CONFIGURACIÓN DEL ADMINISTRADOR ══════════
+  // Pega aquí, entre las comillas, la URL /exec de la Web App de Apps Script.
+  // Ejemplo: const URL_WEBAPP = 'https://script.google.com/macros/s/XXXX/exec';
+  // Si esta URL está puesta, los usuarios solo abren la app y entran con su
+  // usuario y contraseña: nunca ven ni escriben la URL.
   const URL_WEBAPP = '';
   const K_BASE = {
     data: 'prev_dataset_v5',
@@ -128,6 +131,13 @@
   function hojaRemota() { return norm(state.sesion?.hoja) || nombreHoja(); }
   function apiUrl() { return norm(state.config.url || URL_WEBAPP); }
 
+  /** Texto corto del servidor para mostrarlo al administrador. */
+  function hostServidor() {
+    const u = apiUrl();
+    if (!u) return 'sin configurar';
+    try { return new URL(u).host || u; } catch (_) { return u; }
+  }
+
   /** SHA-256 de la contraseña: la clave nunca viaja en texto plano. */
   async function passHash(texto) {
     if (!window.crypto?.subtle) throw new Error('Abre la app por HTTPS para poder iniciar sesión');
@@ -140,7 +150,7 @@
   /** Llamada JSONP con respuesta legible (login, recuperación y panel admin). */
   function jsonpApi(params, timeoutMs) {
     const destino = apiUrl();
-    if (!destino) return Promise.reject(new Error('Falta la URL del Web App. Configúrala en Datos.'));
+    if (!destino) return Promise.reject(new Error('Falta configurar el servidor. Avisa al administrador.'));
     const cb = '__prevApi' + (++apiSeq) + '_' + Date.now();
     return new Promise((res, rej) => {
       const s = document.createElement('script');
@@ -251,7 +261,7 @@
    *  en la lista que se vuelve a pedir por JSONP. */
   async function adminEnviar(params, mensaje, verificar) {
     const destino = apiUrl();
-    if (!destino) return toast('Falta la URL del Web App');
+    if (!destino) return toast('Falta configurar el servidor. Avisa al administrador.');
     state.adminMsg = '';
     try {
       await postSheet(destino, JSON.stringify(Object.assign({ token: tokenSesion() }, params)));
@@ -381,14 +391,18 @@
     state.sesion = ses && ses.token && ses.usuario ? ses : null;
     if (state.sesion) usarNamespace(state.sesion.usuario);
     // La URL del servidor es global; los datos y registros son de cada cuenta.
-    let cfg = leer(K.config, null) || {};
-    if (!cfg.url && !cfg.tecnico) {
-      const anterior = leer('prev_config_v3', null);
-      if (anterior && (anterior.url || anterior.tecnico)) cfg = anterior;
-    }
-    state.config = { url: norm(cfg.url) || URL_WEBAPP, token: '',
+    // Arranque limpio multiusuario: no se hereda la configuración de la app
+    // anterior (URL/token/hoja de un solo usuario). La URL sale de URL_WEBAPP.
+    const cfg = leer(K.config, null) || {};
+    let url = norm(cfg.url) || URL_WEBAPP;
+    // Si se instaló una APK nueva con otra URL fija, esa manda: así un cambio
+    // de despliegue no queda tapado por la URL vieja guardada en el teléfono.
+    if (URL_WEBAPP && norm(cfg.url) && norm(cfg.urlBase) !== URL_WEBAPP) url = URL_WEBAPP;
+    state.config = { url, urlBase: URL_WEBAPP, token: '',
       tecnico: cfg.tecnico || '', hoja: norm(cfg.hoja) || '' };
-    if (state.config.url !== norm(cfg.url)) escribir(K.config, state.config);
+    if (state.config.url !== norm(cfg.url) || norm(cfg.urlBase) !== URL_WEBAPP) {
+      escribir(K.config, state.config);
+    }
     state.progress = leer(K.progress, {});
     state.archivoMeta = leer(K.archivo, null);
     const guardado = leer(K.data, null);
@@ -484,8 +498,6 @@
   function viewLogin() {
     const sinUrl = !apiUrl();
     const editarUrl = sinUrl || state.mostrarUrl;
-    let servidor = '';
-    try { servidor = new URL(apiUrl()).host; } catch (_) { servidor = apiUrl() || '—'; }
     return `<div class="login-wrap">
       <div class="login-logo">UDES</div>
       <h1 class="login-title">Preventivos</h1>
@@ -493,9 +505,11 @@
       ${avisoLogin()}
       <div class="card">
         <h2>Iniciar sesión</h2>
-        ${editarUrl ? `<label class="campo" for="loginUrl">URL del Web App</label>
-          <input class="campo" id="loginUrl" placeholder="https://script.google.com/macros/s/…/exec" value="${esc(state.config.url || '')}">
+        ${sinUrl ? `<div class="aviso-info">Falta configurar el servidor. Esto lo hace el administrador una sola vez.</div>` : ''}
+        ${editarUrl ? `<label class="campo" for="loginUrl">URL del Web App (solo administrador)</label>
+          <input class="campo" id="loginUrl" placeholder="https://script.google.com/macros/s/…/exec" value="${esc(state.config.url || URL_WEBAPP || '')}">
           <button class="btn block mt" data-act="guardar-url">Guardar servidor</button>
+          ${!sinUrl ? '<button class="btn block mt" data-act="cancelar-url" type="button">Cancelar</button>' : ''}
           <hr class="sep">` : ''}
         <label class="campo" for="loginUsuario">Usuario</label>
         <input class="campo" id="loginUsuario" autocapitalize="none" autocomplete="username" placeholder="Ej. daniel">
@@ -507,9 +521,8 @@
         <button class="btn primary block mt" data-act="entrar" type="button">Entrar</button>
         <button class="btn block mt" data-act="go" data-hash="#/recuperar" type="button">Olvidé mi contraseña</button>
         <p class="tiny muted center mt">Si aún no tienes cuenta, pide al administrador que te cree una.</p>
-        ${!editarUrl ? `<p class="tiny muted center mt">Servidor: ${esc(servidor)} · <button class="btn as-link" data-act="cambiar-url" type="button">Cambiar</button></p>` : ''}
       </div>
-      <p class="tiny muted center">v${esc(APP_VERSION)} · ${esc(window.APP_BUILD || 'local')}</p>
+      <p class="tiny muted center"><span class="version-tap" data-act="version-tap" role="button" tabindex="0" aria-label="Versión de la app">v${esc(APP_VERSION)} · ${esc(window.APP_BUILD || 'local')}</span></p>
     </div>`;
   }
 
@@ -546,6 +559,7 @@
         <div class="tiny muted">Hoja asignada: ${esc(s.hoja || '—')}</div></div></div>
       <button class="btn block mt" data-act="go" data-hash="#/cambiar-pass">Cambiar mi contraseña</button>
       ${s.rol === 'admin' ? '<button class="btn primary block mt" data-act="go" data-hash="#/admin">Administrar usuarios</button>' : ''}
+      ${s.rol === 'admin' ? `<div class="small muted mt">Servidor: <b>${esc(hostServidor())}</b><br><button class="btn as-link" data-act="go" data-hash="#/datos" type="button">Cambiar URL del servidor (en Datos)</button></div>` : ''}
       <button class="btn block mt" data-act="logout">Cerrar sesión</button>
     </div>`;
   }
@@ -843,7 +857,8 @@
         <button class="btn block mt" data-act="limpiar-cache">↻ Forzar actualización (borrar caché y recargar)</button>
         ${state.sesion?.rol === 'admin' ? `
           <label class="campo" for="cfgUrl">URL del Web App (solo administrador)</label>
-          <input class="campo" id="cfgUrl" placeholder="https://script.google.com/macros/s/…/exec" value="${esc(state.config.url || '')}">
+          <input class="campo" id="cfgUrl" placeholder="https://script.google.com/macros/s/…/exec" value="${esc(state.config.url || URL_WEBAPP || '')}">
+          <p class="tiny muted">Para que los usuarios no tengan que escribirla, deja esta misma URL fija en <span class="mono">URL_WEBAPP</span> dentro de <span class="mono">app.js</span> antes de compilar la APK. Déjala vacía para volver a la URL del código.</p>
         ` : ''}
         <div class="small muted mt">Cuenta: <b>@${esc(state.sesion?.usuario || '')}</b><br>
           Pestaña asignada en Google Sheets: <b>${esc(state.sesion?.hoja || '—')}</b></div>
@@ -1925,7 +1940,7 @@
   async function sincronizar(silent) {
     const url = apiUrl();
     const out = $('#syncResult');
-    if (!url) { if (!silent) toast('Falta la URL del Web App'); return false; }
+    if (!url) { if (!silent) toast('Falta configurar el servidor. Avisa al administrador.'); return false; }
     if (!tokenSesion()) { sesionExpirada('Entra de nuevo para sincronizar.'); return false; }
     if (syncEnCurso) return false;
     syncEnCurso = true;
@@ -2014,14 +2029,30 @@
     const b = e.target.closest('[data-act]'); if (!b) return;
     switch (b.dataset.act) {
       case 'go': go(b.dataset.hash); break;
+      case 'version-tap': {
+        // Gesto oculto para el administrador: 5 toques en la versión del login
+        // muestran el campo de URL. Los usuarios normales nunca lo ven.
+        const ahora = Date.now();
+        if (ahora - (state.ultimoTapVersion || 0) > 1500) state.tapsVersion = 0;
+        state.ultimoTapVersion = ahora;
+        state.tapsVersion = (state.tapsVersion || 0) + 1;
+        if (state.tapsVersion >= 5) {
+          state.tapsVersion = 0;
+          state.mostrarUrl = true;
+          render();
+          toast('Configuración del servidor (solo administrador)');
+        }
+        break;
+      }
       case 'cambiar-url': state.mostrarUrl = true; render(); break;
+      case 'cancelar-url': state.mostrarUrl = false; render(); break;
       case 'guardar-url': {
         const u = norm($('#loginUrl')?.value);
         if (!u) return toast('Pega la URL del Web App');
         state.config.url = u;
         state.mostrarUrl = false;
         escribir(K.config, Object.assign({}, state.config, { url: u }));
-        toast('Servidor guardado'); render(); break;
+        toast('Servidor guardado. Ya no se volverá a pedir.'); render(); break;
       }
       case 'ver-pass': {
         const inp = document.getElementById(b.dataset.target || '');
@@ -2136,13 +2167,18 @@
       }
       case 'etiquetas': go('#/etiquetas'); break;
       case 'generar-etiquetas': generarEtiquetas(); break;
-      case 'guardar-config':
+      case 'guardar-config': {
+        // La URL es global del teléfono: solo el admin puede cambiarla.
+        const cfgUrlEl = $('#cfgUrl');
+        let url = state.config.url;
+        if (cfgUrlEl && state.sesion?.rol === 'admin') url = norm(cfgUrlEl.value) || URL_WEBAPP;
         state.config = Object.assign({}, state.config, {
-          url: norm($('#cfgUrl')?.value || state.config.url),
+          url,
           tecnico: $('#cfgTecnico')?.value ?? state.config.tecnico,
         });
         escribir(K.config, state.config); toast('Configuración guardada');
         await sincronizarAuto(); render(); break;
+      }
       case 'borrar-progreso':
         if (confirm('¿Borrar todos los registros de esta jornada en el teléfono?')) {
           delete state.progress[state.jornadaId]; guardarProgreso(); toast('Registros borrados'); render();
