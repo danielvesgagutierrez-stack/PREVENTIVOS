@@ -9,7 +9,7 @@
   // Las claves cambian con cada versión: Android conserva localStorage al
   // actualizar la APK, así que los datos viejos quedan guardados pero la app
   // nueva arranca limpia y cada usuario carga e importa su propio cronograma.
-  const APP_VERSION = '2026-12-03-v43';
+  const APP_VERSION = '2026-12-03-v44';
   // ══════════ CONFIGURACIÓN DEL ADMINISTRADOR ══════════
   // Pega aquí, entre las comillas, la URL /exec de la Web App de Apps Script.
   // Ejemplo: const URL_WEBAPP = 'https://script.google.com/macros/s/XXXX/exec';
@@ -28,6 +28,7 @@
     firma: 'prev_firma_v5',         // huella de lo ya enviado: evita reenviar lo idéntico
     sesion: 'prev_sesion_v5',       // token de la cuenta que tiene la sesión abierta
   };
+  const K_RECORDAR = 'prev_recordar_v5'; // acceso rápido local (usuario/clave recordados)
   const K = { ...K_BASE };
   const K_NS = ['data', 'progress', 'jornada', 'archivo', 'pendiente', 'sync', 'cargar', 'firma'];
 
@@ -58,6 +59,7 @@
     ultimoScan: { texto: '', hora: 0 }, filtroTimer: null,
     sesion: null, adminUsuarios: null, adminCargando: false, adminMsg: '',
     adminIntentado: false, mostrarUrl: false,
+    bio: { disponible: false, tipo: 'Biometría', nombre: 'huella' },
   };
 
   const $ = (sel) => document.querySelector(sel);
@@ -131,6 +133,178 @@
   function hojaRemota() { return norm(state.sesion?.hoja) || nombreHoja(); }
   function apiUrl() { return norm(state.config.url || URL_WEBAPP); }
 
+  /* ---------------- acceso rápido (recordar / biometría) ---------------- */
+
+  function leerRecordado() {
+    const r = leer(K_RECORDAR, null);
+    if (!r || !r.usuario) return null;
+    return {
+      usuario: norm(r.usuario).toLowerCase(),
+      passHash: norm(r.passHash),
+      bio: !!r.bio,
+      nombre: norm(r.nombre),
+      credentialId: norm(r.credentialId),
+    };
+  }
+  function guardarRecordado(obj) { escribir(K_RECORDAR, obj); }
+  function borrarRecordado() { try { localStorage.removeItem(K_RECORDAR); } catch (_) {} }
+
+  function pluginBiometrico() {
+    try { return window.Capacitor?.Plugins?.NativeBiometric || window.NativeBiometric || null; } catch (_) { return null; }
+  }
+  function bioDisponible() { return !!(state.bio?.disponible || (state.bio?.modo === 'nativo' && pluginBiometrico())); }
+
+  async function detectarBiometria() {
+    // APK / Capacitor: usar plugin nativo (huella/Face ID/PIN del dispositivo).
+    try {
+      const nb = pluginBiometrico();
+      if (nb?.isAvailable) {
+        const r = await nb.isAvailable();
+        if (r?.isAvailable) {
+          state.bio.disponible = true;
+          state.bio.modo = 'nativo';
+          state.bio.tipo = 'Huella o Face ID';
+          state.bio.nombre = 'huella o Face ID';
+          return;
+        }
+      }
+    } catch (_) { /* seguir con WebAuthn */ }
+    // Navegador/PWA: WebAuthn de plataforma.
+    try {
+      if (!window.PublicKeyCredential?.isUserVerifyingPlatformAuthenticatorAvailable) return;
+      const ok = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+      if (!ok) return;
+      state.bio.disponible = true;
+      state.bio.modo = 'webauthn';
+      // Nombre amigable genérico (no podemos detectar huella/face con certeza en web).
+      state.bio.tipo = 'Huella o Face ID';
+      state.bio.nombre = 'huella o Face ID';
+    } catch (_) { /* sin biometría disponible */ }
+  }
+
+  function bufB64(buf) {
+    const bytes = buf instanceof ArrayBuffer ? new Uint8Array(buf) : new Uint8Array(buf.buffer || []);
+    let s = '';
+    bytes.forEach((b) => { s += String.fromCharCode(b); });
+    return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  }
+  function b64Buf(b64) {
+    const s = String(b64 || '').replace(/-/g, '+').replace(/_/g, '/');
+    const pad = s.length % 4 ? '='.repeat(4 - (s.length % 4)) : '';
+    const bin = atob(s + pad);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out.buffer;
+  }
+  function randomBuf(n) {
+    const b = new Uint8Array(n);
+    crypto.getRandomValues(b);
+    return b.buffer;
+  }
+
+  async function biometriaRegistrar(usuario) {
+    if (!bioDisponible()) throw new Error('Este dispositivo no tiene huella o Face ID disponible.');
+    if (state.bio?.modo === 'nativo') {
+      const nb = pluginBiometrico();
+      if (!nb?.verifyIdentity) throw new Error('La biometría nativa no está disponible en esta APK.');
+      await nb.verifyIdentity({
+        reason: 'Confirma tu huella para activar el acceso rápido',
+        title: 'Activar acceso rápido',
+        subtitle: 'Preventivos UDES',
+        description: 'Usa tu huella o Face ID para entrar más rápido en este teléfono.',
+        useFallback: true,
+      });
+      return { credentialId: 'native' };
+    }
+    const cred = await navigator.credentials.create({
+      publicKey: {
+        challenge: randomBuf(32),
+        rp: { name: 'Preventivos UDES' },
+        user: {
+          id: new TextEncoder().encode('prev:' + usuario),
+          name: usuario,
+          displayName: usuario,
+        },
+        pubKeyCredParams: [
+          { type: 'public-key', alg: -7 },
+          { type: 'public-key', alg: -257 },
+        ],
+        authenticatorSelection: {
+          authenticatorAttachment: 'platform',
+          userVerification: 'required',
+          residentKey: 'preferred',
+        },
+        timeout: 60000,
+        attestation: 'none',
+      },
+    });
+    if (!cred?.rawId) throw new Error('No se pudo activar la huella.');
+    return { credentialId: bufB64(cred.rawId) };
+  }
+
+  async function biometriaVerificar(credentialId) {
+    if (!bioDisponible()) throw new Error('Este dispositivo no tiene huella o Face ID disponible.');
+    if (state.bio?.modo === 'nativo' || credentialId === 'native') {
+      const nb = pluginBiometrico();
+      if (!nb?.verifyIdentity) throw new Error('La biometría nativa no está disponible en esta APK.');
+      await nb.verifyIdentity({
+        reason: 'Confirma tu huella para entrar',
+        title: 'Entrar a Preventivos',
+        subtitle: 'Acceso rápido',
+        description: 'Usa tu huella o Face ID.',
+        useFallback: true,
+      });
+      return true;
+    }
+    const opts = {
+      publicKey: {
+        challenge: randomBuf(32),
+        timeout: 60000,
+        userVerification: 'required',
+      },
+    };
+    if (credentialId) {
+      opts.publicKey.allowCredentials = [{ type: 'public-key', id: b64Buf(credentialId), transports: ['internal'] }];
+    }
+    const aserto = await navigator.credentials.get(opts);
+    if (!aserto) throw new Error('No se confirmó la huella.');
+    return true;
+  }
+
+  async function activarBiometriaRecordada() {
+    const rec = leerRecordado();
+    if (!rec?.usuario || !rec?.passHash) return toast('Primero entra con "Recordar mis datos" activado.');
+    if (!bioDisponible()) return toast('Este dispositivo no permite huella/Face ID desde la app.');
+    try {
+      const r = await biometriaRegistrar(rec.usuario);
+      guardarRecordado(Object.assign({}, rec, { bio: true, credentialId: r.credentialId }));
+      toast('Huella/Face ID activada para entrar más rápido.');
+      render();
+    } catch (e) {
+      const msg = /cancel|abort|not allowed/i.test(e?.message || e?.name || '') ? 'No se activó la huella.' : (e.message || 'No se pudo activar la huella.');
+      toast(msg);
+    }
+  }
+
+  async function entrarConBiometria() {
+    const rec = leerRecordado();
+    if (!rec?.usuario || !rec?.passHash) return toast('No hay datos guardados. Entra una vez y marca "Recordar mis datos".');
+    if (!rec.bio) return toast('La huella no está activada en este teléfono.');
+    try {
+      await biometriaVerificar(rec.credentialId);
+    } catch (e) {
+      const msg = /cancel|abort|not allowed/i.test(e?.message || e?.name || '') ? 'Huella cancelada.' : (e.message || 'No se pudo verificar la huella.');
+      return toast(msg);
+    }
+    await hacerLogin(rec.usuario, rec.passHash, true);
+  }
+
+  async function entrarRapidoGuardado() {
+    const rec = leerRecordado();
+    if (!rec?.usuario || !rec?.passHash) return toast('No hay datos guardados.');
+    await hacerLogin(rec.usuario, rec.passHash, true);
+  }
+
   /** Texto corto del servidor para mostrarlo al administrador. */
   function hostServidor() {
     const u = apiUrl();
@@ -187,11 +361,12 @@
     setTimeout(() => location.reload(), 250);
   }
 
-  function cerrarSesion(msg) {
+  function cerrarSesion(msg, opts) {
     const token = tokenSesion();
     if (token) jsonpApi({ accion: 'logout', token }).catch(() => {});
     state.sesion = null;
     try { localStorage.removeItem(K.sesion); } catch (_) {}
+    if (opts?.borrarRecordado) borrarRecordado();
     if (msg) { try { localStorage.setItem('prev_aviso_v5', msg); } catch (_) {} }
     location.hash = '#/login';
     setTimeout(() => location.reload(), 250);
@@ -204,17 +379,42 @@
     usarNamespace(ses.usuario);
   }
 
-  async function hacerLogin() {
-    const usuario = norm($('#loginUsuario')?.value).toLowerCase().replace(/\s+/g, '');
-    const pass = $('#loginPass')?.value || '';
+  async function hacerLogin(usuarioArg, passHashArg, desdeRapido) {
+    const usuario = norm(usuarioArg || $('#loginUsuario')?.value).toLowerCase().replace(/\s+/g, '');
+    const passPlano = $('#loginPass')?.value || '';
+    const pass = passHashArg || (passPlano ? await passHash(passPlano) : '');
+    const recordar = !!$('#loginRecordar')?.checked;
     if (!usuario) return toast('Escribe tu usuario');
-    if (pass.length < 4) return toast('Escribe tu contraseña');
+    if (!passHashArg && passPlano.length < 4) return toast('Escribe tu contraseña');
+    if (!pass) return toast('Escribe tu contraseña');
     toast('Entrando…');
     try {
-      const r = await jsonpApi({ accion: 'login', usuario, pass: await passHash(pass) });
-      if (!r.ok) return toast(r.error || 'No se pudo entrar');
+      const r = await jsonpApi({ accion: 'login', usuario, pass });
+      if (!r.ok) {
+        if (desdeRapido && /contrase|credencial|bloquead|usuario/i.test(r.error || '')) {
+          // Credencial guardada ya no sirve: limpiar para evitar confusión.
+          const rec = leerRecordado();
+          if (rec?.usuario === usuario) { rec.passHash = ''; rec.bio = false; rec.credentialId = ''; guardarRecordado(rec); }
+        }
+        return toast(r.error || 'No se pudo entrar');
+      }
       entrarSesion({ token: r.token, usuario: r.usuario, nombre: r.nombre,
         rol: r.rol, hoja: r.hoja });
+      if (recordar) {
+        const previo = leerRecordado() || {};
+        const mismo = previo.usuario === r.usuario;
+        guardarRecordado({
+          usuario: r.usuario,
+          nombre: r.nombre || r.usuario,
+          passHash: pass,
+          bio: mismo ? !!previo.bio : false,
+          credentialId: mismo ? (previo.credentialId || '') : '',
+        });
+      } else if (!passHashArg && $('#loginRecordar') && !recordar) {
+        // Si el usuario entró manualmente sin marcar recordar, no tocamos un recuerdo de otra cuenta.
+        const previo = leerRecordado();
+        if (previo?.usuario === r.usuario) borrarRecordado();
+      }
       location.hash = '#/inicio';
       setTimeout(() => location.reload(), 120);
     } catch (e) { toast(e.message); }
@@ -252,6 +452,9 @@
       const r = await jsonpApi({ accion: 'cambiar', token: tokenSesion(),
         actual: await passHash(actual), pass: await passHash(nueva) });
       if (!r.ok) return toast(r.error || 'No se pudo cambiar la contraseña');
+      // La contraseña cambió: el hash guardado ya no sirve.
+      const rec = leerRecordado();
+      if (rec?.usuario === state.sesion?.usuario) { rec.passHash = ''; rec.bio = false; rec.credentialId = ''; guardarRecordado(rec); }
       cerrarSesion(r.mensaje || 'Contraseña cambiada. Entra de nuevo.');
     } catch (e) { toast(e.message); }
   }
@@ -498,6 +701,10 @@
   function viewLogin() {
     const sinUrl = !apiUrl();
     const editarUrl = sinUrl || state.mostrarUrl;
+    const rec = leerRecordado();
+    const mismoUsuario = rec?.usuario || '';
+    const puedeRapido = !!(rec?.usuario && rec?.passHash);
+    const puedeBio = puedeRapido && !!rec?.bio && bioDisponible();
     return `<div class="login-wrap">
       <div class="login-logo">UDES</div>
       <h1 class="login-title">Preventivos</h1>
@@ -511,19 +718,27 @@
           <button class="btn block mt" data-act="guardar-url">Guardar servidor</button>
           ${!sinUrl ? '<button class="btn block mt" data-act="cancelar-url" type="button">Cancelar</button>' : ''}
           <hr class="sep">` : ''}
+        ${puedeRapido ? `<div class="aviso-ok">Acceso rápido listo para <b>@${esc(rec.usuario)}</b>.</div>
+          ${puedeBio ? `<button class="btn primary block mt" data-act="entrar-huella" type="button">Entrar con huella / Face ID</button>` : ''}
+          <button class="btn ${puedeBio ? '' : 'primary'} block mt" data-act="entrar-guardado" type="button">Entrar con datos guardados</button>
+          <button class="btn block mt" data-act="olvidar-recordado" type="button">Olvidar datos de este teléfono</button>
+          <hr class="sep">` : ''}
         <label class="campo" for="loginUsuario">Usuario</label>
-        <input class="campo" id="loginUsuario" autocapitalize="none" autocomplete="username" placeholder="Ej. daniel">
+        <input class="campo" id="loginUsuario" autocapitalize="none" autocomplete="username" placeholder="Ej. daniel" value="${esc(mismoUsuario)}">
         <label class="campo" for="loginPass">Contraseña</label>
         <div class="row">
           <input class="campo grow" id="loginPass" type="password" autocomplete="current-password" placeholder="Tu contraseña">
           <button class="btn sm" data-act="ver-pass" data-target="loginPass" type="button" aria-label="Mostrar contraseña">👁</button>
         </div>
+        <label class="check-row mt"><input type="checkbox" id="loginRecordar" ${puedeRapido ? 'checked' : ''}> <span>Recordar mis datos en este teléfono</span></label>
+        <p class="tiny muted mt">Se guarda en este teléfono para entrar más rápido. No uses esta opción en un teléfono compartido.</p>
         <button class="btn primary block mt" data-act="entrar" type="button">Entrar</button>
         <button class="btn block mt" data-act="go" data-hash="#/recuperar" type="button">Olvidé mi contraseña</button>
         <p class="tiny muted center mt">Si aún no tienes cuenta, pide al administrador que te cree una.</p>
       </div>
       <p class="tiny muted center"><span class="version-tap" data-act="version-tap" role="button" tabindex="0" aria-label="Versión de la app">v${esc(APP_VERSION)} · ${esc(window.APP_BUILD || 'local')}</span></p>
     </div>`;
+  }
   }
 
   function viewRecuperar() {
@@ -553,6 +768,10 @@
 
   function viewCuenta() {
     const s = state.sesion || {};
+    const rec = leerRecordado();
+    const mismo = rec?.usuario === s.usuario;
+    const bioActiva = !!(mismo && rec?.bio);
+    const guardado = !!(mismo && rec?.passHash);
     return `<div class="card"><h2>Mi cuenta</h2>
       <div class="row spread"><div class="grow"><b>${esc(s.nombre || s.usuario || '')}</b>
         <div class="small muted">@${esc(s.usuario || '')} · ${esc(s.rol === 'admin' ? 'Administrador' : 'Usuario')}</div>
@@ -560,6 +779,14 @@
       <button class="btn block mt" data-act="go" data-hash="#/cambiar-pass">Cambiar mi contraseña</button>
       ${s.rol === 'admin' ? '<button class="btn primary block mt" data-act="go" data-hash="#/admin">Administrar usuarios</button>' : ''}
       ${s.rol === 'admin' ? `<div class="small muted mt">Servidor: <b>${esc(hostServidor())}</b><br><button class="btn as-link" data-act="go" data-hash="#/datos" type="button">Cambiar URL del servidor (en Datos)</button></div>` : ''}
+      <hr class="sep">
+      <h3>Acceso rápido en este teléfono</h3>
+      <div class="small muted">${guardado ? `Hay datos guardados para <b>@${esc(rec.usuario)}</b>.` : 'No hay datos guardados en este teléfono.'}</div>
+      ${bioDisponible() ? `<div class="small muted mt">Huella / Face ID: <b>${bioActiva ? 'activada' : (guardado ? 'disponible, sin activar' : 'actívala después de guardar tus datos')}</b></div>
+        ${guardado && !bioActiva ? '<button class="btn block mt" data-act="activar-huella" type="button">Activar huella / Face ID</button>' : ''}
+        ${bioActiva ? '<button class="btn block mt" data-act="quitar-huella" type="button">Quitar huella / Face ID</button>' : ''}` : '<div class="tiny muted mt">Este dispositivo/navegador no reporta huella o Face ID disponible.</div>'}
+      ${guardado ? '<button class="btn block mt" data-act="olvidar-recordado" type="button">Olvidar datos guardados</button>' : ''}
+      <p class="tiny muted mt">La huella solo desbloquea el acceso guardado en este teléfono. Si cambias la contraseña o la cuenta se bloquea, tendrás que entrar con usuario y contraseña.</p>
       <button class="btn block mt" data-act="logout">Cerrar sesión</button>
     </div>`;
   }
@@ -2060,6 +2287,21 @@
         break;
       }
       case 'entrar': await hacerLogin(); break;
+      case 'entrar-guardado': await entrarRapidoGuardado(); break;
+      case 'entrar-huella': await entrarConBiometria(); break;
+      case 'activar-huella': await activarBiometriaRecordada(); break;
+      case 'quitar-huella': {
+        const rec = leerRecordado();
+        if (rec) { rec.bio = false; rec.credentialId = ''; guardarRecordado(rec); }
+        toast('Huella/Face ID desactivada en este teléfono.');
+        render();
+        break;
+      }
+      case 'olvidar-recordado':
+        borrarRecordado();
+        toast('Datos guardados eliminados de este teléfono.');
+        render();
+        break;
       case 'recuperar': await hacerRecuperar(); break;
       case 'cambiar-pass': await hacerCambioPass(); break;
       case 'logout': cerrarSesion('Sesión cerrada.'); break;
@@ -2241,6 +2483,7 @@
   (async () => {
     await limpiarCacheApk();
     await cargar(); render();
+    detectarBiometria().then(() => { if (state.ruta === '#/login' || partes()[0] === 'cuenta') render(); }).catch(() => {});
     setTimeout(() => sincronizarAuto(), 1500); // sincroniza al abrir la APK
     if ('serviceWorker' in navigator && !esApk()) {
       window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));

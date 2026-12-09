@@ -207,6 +207,8 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 16px 0; }
 .admin-item { align-items: flex-start; flex-wrap: wrap; }
 .admin-actions { display: flex; gap: 6px; }
 .admin-actions .btn { flex: 0 0 auto; }
+.check-row { display: flex; align-items: flex-start; gap: 10px; font-size: 14px; color: var(--text); margin-top: 10px; }
+.check-row input[type="checkbox"] { width: 20px; height: 20px; margin-top: 2px; flex: 0 0 auto; accent-color: var(--teal); }
 
 @media (min-width: 700px) {
   #view { padding-top: 20px; }
