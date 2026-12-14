@@ -9,7 +9,7 @@
   // Las claves cambian con cada versión: Android conserva localStorage al
   // actualizar la APK, así que los datos viejos quedan guardados pero la app
   // nueva arranca limpia y cada usuario carga e importa su propio cronograma.
-  const APP_VERSION = '2026-12-03-v44';
+  const APP_VERSION = '2026-12-11-v46';
   // ══════════ CONFIGURACIÓN DEL ADMINISTRADOR ══════════
   // Pega aquí, entre las comillas, la URL /exec de la Web App de Apps Script.
   // Ejemplo: const URL_WEBAPP = 'https://script.google.com/macros/s/XXXX/exec';
@@ -17,16 +17,16 @@
   // usuario y contraseña: nunca ven ni escriben la URL.
   const URL_WEBAPP = 'https://script.google.com/macros/s/AKfycbzdxi22mzMLW9FxFDy2FtvoAXetAKuI-wlpz6YiegE_ETEe-1ZGnH2Mvr8ncMKnNU21EQ/exec';
   const K_BASE = {
-    data: 'prev_dataset_v5',
-    progress: 'prev_progress_v5',
-    config: 'prev_config_v5',
-    jornada: 'prev_jornada_v5',
-    archivo: 'prev_archivo_v5',
-    pendiente: 'prev_pendiente_v5', // seriales que no se pudieron enviar (sin internet)
-    sync: 'prev_sync_v5',           // resultado de la última sincronización
-    cargar: 'prev_cargar_v5',       // cronograma pendiente de subir al Sheet
-    firma: 'prev_firma_v5',         // huella de lo ya enviado: evita reenviar lo idéntico
-    sesion: 'prev_sesion_v5',       // token de la cuenta que tiene la sesión abierta
+    data: 'prev_dataset_v6',
+    progress: 'prev_progress_v6',
+    config: 'prev_config_v6',
+    jornada: 'prev_jornada_v6',
+    archivo: 'prev_archivo_v6',
+    pendiente: 'prev_pendiente_v6', // claves que no se pudieron enviar (sin internet)
+    sync: 'prev_sync_v6',           // resultado de la última sincronización
+    cargar: 'prev_cargar_v6',       // cronograma pendiente de subir al Sheet
+    firma: 'prev_firma_v6',         // huella de lo ya enviado: evita reenviar lo idéntico
+    sesion: 'prev_sesion_v6',       // token de la cuenta que tiene la sesión abierta
   };
   const K_RECORDAR = 'prev_recordar_v5'; // acceso rápido local (usuario/clave recordados)
   const K = { ...K_BASE };
@@ -49,7 +49,7 @@
   const COLUMNAS_POR_DEFECTO = {
     edificio: 0, piso: 1, oficina: 2, serial: 3, tipo: 4, programada: 5,
     ejecutada: 6, tecnico: 7, semestre: 8, duracion: 9, seguimiento: 10,
-    observaciones: 11, serialEquipo: 12, headerRow: 0,
+    observaciones: 11, serialEquipo: 12, clave: 13, headerRow: 0,
   };
 
   const state = {
@@ -58,7 +58,8 @@
     horas: '1 hora', filtroEdificio: '', filtroTexto: '', hojas: [],
     ultimoScan: { texto: '', hora: 0 }, filtroTimer: null,
     sesion: null, adminUsuarios: null, adminCargando: false, adminMsg: '',
-    adminIntentado: false, mostrarUrl: false,
+    adminIntentado: false, adminEdit: '', mostrarUrl: false, loginManual: false,
+    restaurando: false,
     bio: { disponible: false, tipo: 'Biometría', nombre: 'huella' },
   };
 
@@ -120,11 +121,86 @@
     return m ? Number(m[1].replace(',', '.')) : 0;
   }
 
+  /** Identificador único de cada fila de equipo. Normalmente es el serial,
+   *  pero un equipo reubicado puede tener una copia con clave propia. */
+  function itemKey(it) { return norm(it?.key || it?.serial); }
+
+  /** Completa claves faltantes en cronogramas viejos y evita colisiones. */
+  function normalizarClaves() {
+    const j = jornada(); if (!j?.items) return;
+    const usadas = {};
+    for (const it of j.items) {
+      let k = norm(it.key) || norm(it.serial);
+      if (!k) continue;
+      let n = 1;
+      while (usadas[k]) { n++; k = k.replace(/#\d+$/, '') + '#' + n; }
+      usadas[k] = (usadas[k] || 0) + 1;
+      it.key = k;
+    }
+  }
+
+  /** Clave nueva y única para una fila que se agrega en otra dependencia. */
+  function claveNueva(serial, areaId, itemActual) {
+    const j = jornada();
+    const usadas = new Set((j?.items || []).filter((i) => i !== itemActual).map(itemKey));
+    const base = norm(serial) + '#' + String(areaId || 'nueva').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 12);
+    let k = base, n = 1;
+    while (!k || usadas.has(k)) { n++; k = base + '-' + n; }
+    return k;
+  }
+
   function descargar(datos, nombre, mime) {
-    const url = URL.createObjectURL(new Blob([datos], { type: mime }));
+    const blob = datos instanceof Blob ? datos : new Blob([datos], { type: mime });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a'); a.href = url; a.download = nombre;
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 8000);
+  }
+
+  function capPlugin(nombre) {
+    try { return window.Capacitor?.Plugins?.[nombre] || null; } catch (_) { return null; }
+  }
+  function blobBase64(blob) {
+    return new Promise((res, rej) => {
+      const fr = new FileReader();
+      fr.onload = () => res(String(fr.result || '').split(',')[1] || '');
+      fr.onerror = () => rej(fr.error || new Error('No se pudo leer el archivo'));
+      fr.readAsDataURL(blob);
+    });
+  }
+
+  /** Guarda de verdad en el teléfono: plugin nativo (APK), compartir web o
+   *  descarga del navegador. En el WebView de Android el <a download> no basta. */
+  async function guardarArchivo(datos, nombre, mime) {
+    const blob = datos instanceof Blob ? datos : new Blob([datos], { type: mime });
+    const fs = capPlugin('Filesystem');
+    const sh = capPlugin('Share');
+    if (fs?.writeFile) {
+      try {
+        const b64 = await blobBase64(blob);
+        const w = await fs.writeFile({ path: nombre, data: b64, directory: 'CACHE', recursive: true });
+        if (sh?.share) {
+          const opt = { title: nombre, dialogTitle: 'Guardar o compartir el informe' };
+          if (w?.uri) opt.files = [w.uri];
+          await sh.share(opt);
+          toast('Informe listo. Elige dónde guardarlo.');
+          return true;
+        }
+        if (w?.uri) { toast('Informe guardado en la app.'); return true; }
+      } catch (e) { console.warn('Archivo nativo no disponible:', e); }
+    }
+    try {
+      if (navigator.share && navigator.canShare) {
+        const file = new File([blob], nombre, { type: mime });
+        if (navigator.canShare({ files: [file] })) {
+          await navigator.share({ files: [file], title: nombre });
+          return true;
+        }
+      }
+    } catch (e) { console.warn('Compartir no disponible:', e); }
+    descargar(blob, nombre, mime);
+    toast('Informe listo: revisa las descargas del teléfono.');
+    return true;
   }
 
   /* ---------------- sesión y API ---------------- */
@@ -394,7 +470,7 @@
         if (desdeRapido && /contrase|credencial|bloquead|usuario/i.test(r.error || '')) {
           // Credencial guardada ya no sirve: limpiar para evitar confusión.
           const rec = leerRecordado();
-          if (rec?.usuario === usuario) { rec.passHash = ''; rec.bio = false; rec.credentialId = ''; guardarRecordado(rec); }
+          if (rec?.usuario === usuario) { rec.passHash = ''; rec.bio = false; rec.credentialId = ''; guardarRecordado(rec); render(); }
         }
         return toast(r.error || 'No se pudo entrar');
       }
@@ -410,10 +486,9 @@
           bio: mismo ? !!previo.bio : false,
           credentialId: mismo ? (previo.credentialId || '') : '',
         });
-      } else if (!passHashArg && $('#loginRecordar') && !recordar) {
-        // Si el usuario entró manualmente sin marcar recordar, no tocamos un recuerdo de otra cuenta.
-        const previo = leerRecordado();
-        if (previo?.usuario === r.usuario) borrarRecordado();
+      } else if (!passHashArg && !recordar) {
+        // Entró manualmente sin guardar: se olvida cualquier acceso rápido previo.
+        borrarRecordado();
       }
       location.hash = '#/inicio';
       setTimeout(() => location.reload(), 120);
@@ -470,15 +545,17 @@
       await postSheet(destino, JSON.stringify(Object.assign({ token: tokenSesion() }, params)));
       state.adminUsuarios = null;
       state.adminIntentado = false;
-      const lista = await cargarAdmin();
+      // Forzar una consulta nueva: si la lista inicial aún estaba cargando,
+      // no se debe validar contra datos viejos y avisar "no se creó".
+      const lista = await cargarAdmin(true);
       const aviso = verificar ? verificar(lista || []) : '';
       if (aviso) return toast(aviso);
       if (mensaje) toast(mensaje);
     } catch (e) { toast('No se pudo conectar: ' + e.message); }
   }
 
-  async function cargarAdmin() {
-    if (state.adminCargando) return state.adminUsuarios;
+  async function cargarAdmin(forzar) {
+    if (state.adminCargando && !forzar) return state.adminUsuarios;
     state.adminCargando = true;
     state.adminIntentado = true;
     try {
@@ -552,13 +629,13 @@
   // Solo cuenta lo registrado de verdad (Guardar y seguir / cambio traído del Sheet).
   // Los colores que vienen en el Excel son el cronograma, no un registro real.
   function registradoDe(item) {
-    const p = progreso(state.jornadaId, item.serial);
+    const p = progreso(state.jornadaId, itemKey(item));
     return p && p.registrado ? p.estado : null;
   }
   function estadoDe(item) { return registradoDe(item) || 'PENDIENTE'; }
-  function novedadDe(item) { return progreso(state.jornadaId, item.serial)?.novedad || item.novedad || ''; }
+  function novedadDe(item) { return progreso(state.jornadaId, itemKey(item))?.novedad || item.novedad || ''; }
   function horasDe(item) {
-    const p = progreso(state.jornadaId, item.serial);
+    const p = progreso(state.jornadaId, itemKey(item));
     const porDefecto = Number(String(item.duracion || '').replace(/\D/g, '')) || 1;
     return p?.horas ?? porDefecto;
   }
@@ -566,7 +643,7 @@
   function stats() {
     const j = jornada(); const c = { OK: 0, NOVEDAD: 0, AUSENTE: 0, ALTA: 0, PENDIENTE: 0, HORAS: 0 };
     for (const it of j?.items || []) {
-      const p = progreso(j.id, it.serial) || {};
+      const p = progreso(j.id, itemKey(it)) || {};
       // Un color del Excel NO es un registro: si no se grabó, cuenta como pendiente.
       const e = p.registrado ? p.estado : 'PENDIENTE';
       c[e] = (c[e] || 0) + 1;
@@ -612,7 +689,10 @@
     // Arranque limpio: cada usuario importa su propio Excel. Ya no se precarga
     // el cronograma de ejemplo dentro de la APK.
     state.data = guardado?.jornadas?.length ? guardado : null;
-    if (state.data?.jornadas?.length) state.jornadaId = state.data.jornadas[0].id;
+    if (state.data?.jornadas?.length) {
+      state.jornadaId = state.data.jornadas[0].id;
+      normalizarClaves();
+    }
     if (!norm(state.config.hoja)) {
       const sugerida = state.archivoMeta?.hoja || state.data?.hoja || '';
       if (sugerida) { state.config.hoja = sugerida; escribir(K.config, state.config); }
@@ -673,7 +753,9 @@
       setTimeout(() => cargarAdmin(), 30);
     }
     if (p[0] === 'equipo') {
-      fotoLeer(decodeURIComponent(p[1] || '')).then((url) => {
+      const id = decodeURIComponent(p[1] || '');
+      const it = items().find((i) => itemKey(i) === id) || items().find((i) => i.serial === id);
+      fotoLeer(it ? itemKey(it) : id).then((url) => {
         const d = $('#fotoActual');
         if (d && url) d.innerHTML = `<img src="${url}" alt="Foto" style="max-width:100%;border-radius:10px">`;
       });
@@ -702,9 +784,9 @@
     const sinUrl = !apiUrl();
     const editarUrl = sinUrl || state.mostrarUrl;
     const rec = leerRecordado();
-    const mismoUsuario = rec?.usuario || '';
     const puedeRapido = !!(rec?.usuario && rec?.passHash);
-    const puedeBio = puedeRapido && !!rec?.bio && bioDisponible();
+    const acceso = puedeRapido && !state.loginManual;
+    const mismoUsuario = acceso ? rec.usuario : '';
     return `<div class="login-wrap">
       <div class="login-logo">UDES</div>
       <h1 class="login-title">Preventivos</h1>
@@ -718,27 +800,25 @@
           <button class="btn block mt" data-act="guardar-url">Guardar servidor</button>
           ${!sinUrl ? '<button class="btn block mt" data-act="cancelar-url" type="button">Cancelar</button>' : ''}
           <hr class="sep">` : ''}
-        ${puedeRapido ? `<div class="aviso-ok">Acceso rápido listo para <b>@${esc(rec.usuario)}</b>.</div>
-          ${puedeBio ? `<button class="btn primary block mt" data-act="entrar-huella" type="button">Entrar con huella / Face ID</button>` : ''}
-          <button class="btn ${puedeBio ? '' : 'primary'} block mt" data-act="entrar-guardado" type="button">Entrar con datos guardados</button>
-          <button class="btn block mt" data-act="olvidar-recordado" type="button">Olvidar datos de este teléfono</button>
-          <hr class="sep">` : ''}
-        <label class="campo" for="loginUsuario">Usuario</label>
-        <input class="campo" id="loginUsuario" autocapitalize="none" autocomplete="username" placeholder="Ej. daniel" value="${esc(mismoUsuario)}">
-        <label class="campo" for="loginPass">Contraseña</label>
-        <div class="row">
-          <input class="campo grow" id="loginPass" type="password" autocomplete="current-password" placeholder="Tu contraseña">
-          <button class="btn sm" data-act="ver-pass" data-target="loginPass" type="button" aria-label="Mostrar contraseña">👁</button>
-        </div>
-        <label class="check-row mt"><input type="checkbox" id="loginRecordar" ${puedeRapido ? 'checked' : ''}> <span>Recordar mis datos en este teléfono</span></label>
-        <p class="tiny muted mt">Se guarda en este teléfono para entrar más rápido. No uses esta opción en un teléfono compartido.</p>
-        <button class="btn primary block mt" data-act="entrar" type="button">Entrar</button>
-        <button class="btn block mt" data-act="go" data-hash="#/recuperar" type="button">Olvidé mi contraseña</button>
-        <p class="tiny muted center mt">Si aún no tienes cuenta, pide al administrador que te cree una.</p>
+        ${acceso ? `<div class="aviso-ok">Hola, <b>${esc(rec.nombre || rec.usuario)}</b><br><span class="tiny">@${esc(rec.usuario)}</span></div>
+          <button class="btn primary block mt" data-act="entrar-guardado" type="button">Entrar</button>
+          <p class="tiny muted center mt">Tus datos ya están guardados en este teléfono.</p>
+          <button class="btn as-link block mt" data-act="login-otra" type="button">Usar otra cuenta</button>
+        ` : `<label class="campo" for="loginUsuario">Usuario</label>
+          <input class="campo" id="loginUsuario" autocapitalize="none" autocomplete="username" placeholder="Ej. daniel" value="${esc(mismoUsuario)}">
+          <label class="campo" for="loginPass">Contraseña</label>
+          <div class="row">
+            <input class="campo grow" id="loginPass" type="password" autocomplete="current-password" placeholder="Tu contraseña">
+            <button class="btn sm" data-act="ver-pass" data-target="loginPass" type="button" aria-label="Mostrar contraseña">👁</button>
+          </div>
+          <label class="check-row mt"><input type="checkbox" id="loginRecordar"> <span>Guardar mis datos para entrar más rápido</span></label>
+          <p class="tiny muted mt">Se guarda en este teléfono. No uses esta opción en un teléfono compartido.</p>
+          <button class="btn primary block mt" data-act="entrar" type="button">Entrar</button>
+          <button class="btn block mt" data-act="go" data-hash="#/recuperar" type="button">Olvidé mi contraseña</button>
+          <p class="tiny muted center mt">Si aún no tienes cuenta, pide al administrador que te cree una.</p>`}
       </div>
       <p class="tiny muted center"><span class="version-tap" data-act="version-tap" role="button" tabindex="0" aria-label="Versión de la app">v${esc(APP_VERSION)} · ${esc(window.APP_BUILD || 'local')}</span></p>
     </div>`;
-  }
   }
 
   function viewRecuperar() {
@@ -804,6 +884,31 @@
     </div>`;
   }
 
+  function adminEditHtml(usuario) {
+    const u = (state.adminUsuarios || []).find((x) => x.usuario === usuario);
+    if (!u) return '';
+    const esPropia = u.usuario === state.sesion?.usuario;
+    return `<div class="card"><div class="row spread"><h2 style="margin:0">Editar @${esc(u.usuario)}</h2>
+      <button class="btn sm" data-act="admin-edit-cancel" type="button">Cancelar</button></div>
+      <label class="campo" for="edUsuario">Usuario (alias)</label>
+      <input class="campo" id="edUsuario" autocapitalize="none" value="${esc(u.usuario)}">
+      <label class="campo" for="edNombre">Nombre completo</label>
+      <input class="campo" id="edNombre" value="${esc(u.nombre || '')}">
+      <label class="campo" for="edCedula">Cédula</label>
+      <input class="campo" id="edCedula" inputmode="numeric" autocomplete="off" placeholder="Dejar vacío para conservar la actual (${esc(u.cedula || '—')})">
+      <label class="campo" for="edFecha">Fecha de expedición</label>
+      <input class="campo" id="edFecha" type="date" value="${esc(u.fecha || '')}">
+      ${esPropia ? '<div class="aviso-info mt">Tu propia cuenta no puede perder el rol de administrador ni ser desactivada o eliminada.</div>' : `
+        <label class="campo" for="edRol">Rol</label>
+        <select class="campo" id="edRol">
+          <option value="user" ${u.rol === 'user' ? 'selected' : ''}>Usuario</option>
+          <option value="admin" ${u.rol === 'admin' ? 'selected' : ''}>Administrador</option>
+        </select>`}
+      <button class="btn primary block mt" data-act="admin-edit-save" type="button">Guardar cambios</button>
+      ${esPropia && u.usuario ? '<p class="tiny muted mt">Si cambias tu alias, la app pedirá entrar de nuevo.</p>' : ''}
+    </div>`;
+  }
+
   function viewAdmin() {
     if (state.sesion?.rol !== 'admin') {
       return `<div class="card vacio"><b>Solo administrador</b>Esta sección es para gestionar las cuentas.</div>`;
@@ -824,20 +929,28 @@
       <button class="btn primary block mt" data-act="admin-crear" type="button">Crear usuario y su hoja</button>
       ${state.adminMsg ? `<div class="aviso-ok mt">${esc(state.adminMsg)}</div>` : ''}
     </div>
+    ${state.adminEdit ? adminEditHtml(state.adminEdit) : ''}
     <div class="card"><div class="row spread"><h2 style="margin:0">Usuarios (${lista ? lista.length : '…'})</h2>
       <button class="btn sm" data-act="admin-refrescar" type="button">↻</button></div>
       ${!lista ? '<p class="small muted mt">Cargando usuarios…</p>' : `<div class="lista mt">
-        ${lista.map((u) => `<div class="item admin-item">
+        ${lista.map((u) => {
+          const esPropia = u.usuario === state.sesion?.usuario;
+          const otroRol = u.rol === 'admin' ? 'user' : 'admin';
+          return `<div class="item admin-item">
           <div class="item-main"><strong>${esc(u.nombre || u.usuario)} ${u.rol === 'admin' ? '<span class="tag">ADMIN</span>' : ''}</strong>
             <small>@${esc(u.usuario)} · hoja ${esc(u.hoja)} · ${esc(u.cedula)}</small>
-            <small>${u.activo ? '<span style="color:#16a34a">Activo</span>' : '<span style="color:#b91c1c">Inactivo</span>'}${u.bloqueado ? ' · bloqueado por intentos' : ''}</small></div>
+            <small>${u.activo ? '<span style="color:#16a34a">Activo</span>' : '<span style="color:#b91c1c">Inactivo</span>'}${u.bloqueado ? ' · bloqueado por intentos' : ''}${u.fecha ? ' · exp. ' + esc(u.fecha) : ''}</small></div>
           <div class="admin-actions">
-            ${u.usuario === state.sesion?.usuario ? '<span class="tiny muted">Tu cuenta</span>' : `
+            <button class="btn sm" data-act="admin-editar" data-usuario="${esc(u.usuario)}" type="button">Editar</button>
+            ${esPropia ? '<span class="tiny muted">Tu cuenta</span>' : `
+              <button class="btn sm" data-act="admin-rol" data-usuario="${esc(u.usuario)}" data-rol="${otroRol}" type="button">${otroRol === 'admin' ? 'Hacer admin' : 'Hacer usuario'}</button>
               <button class="btn sm" data-act="admin-reset" data-usuario="${esc(u.usuario)}" type="button">Reset</button>
-              <button class="btn sm" data-act="admin-toggle" data-usuario="${esc(u.usuario)}" data-activo="${u.activo ? '1' : '0'}" type="button">${u.activo ? 'Desactivar' : 'Activar'}</button>`}
-          </div></div>`).join('')}
+              <button class="btn sm" data-act="admin-toggle" data-usuario="${esc(u.usuario)}" data-activo="${u.activo ? '1' : '0'}" type="button">${u.activo ? 'Desactivar' : 'Activar'}</button>
+              <button class="btn sm" data-act="admin-eliminar" data-usuario="${esc(u.usuario)}" type="button">Eliminar</button>`}
+          </div></div>`;
+        }).join('')}
       </div>`}
-      <p class="tiny muted mt">Reset deja la contraseña igual a la cédula. Si el usuario no puede entrar, desactívalo o restablécele la clave.</p>
+      <p class="tiny muted mt">Reset deja la contraseña igual a la cédula. Eliminar quita la cuenta; su pestaña queda guardada como respaldo oculto.</p>
     </div>`;
   }
 
@@ -941,7 +1054,7 @@
         <div class="mt">${statsHtml(s)}</div>
         <button class="btn primary block mt" data-act="go" data-hash="#/escanear">◎ Escanear en esta área</button></div>
       <div class="card"><h2>Equipos de la dependencia</h2><div class="lista">
-        ${lista.map((i) => `<div class="item" data-act="equipo" data-serial="${esc(i.serial)}">
+        ${lista.map((i) => `<div class="item" data-act="equipo" data-serial="${esc(itemKey(i))}">
           <div class="item-main"><strong class="mono">${esc(i.serial)}</strong>
             <small>${esc(i.tipo)}${novedadDe(i) ? ' · ' + esc(novedadDe(i)) : ''}</small></div>
           ${chip(estadoDe(i))}<span class="chev">›</span></div>`).join('') || '<div class="vacio">Sin equipos</div>'}
@@ -980,17 +1093,19 @@
   }
 
   function viewEquipo(p) {
-    const serial = decodeURIComponent(p[1] || '');
-    const item = items().find((i) => i.serial === serial);
+    const id = decodeURIComponent(p[1] || '');
+    const item = items().find((i) => itemKey(i) === id) || items().find((i) => i.serial === id);
+    const serial = item ? item.serial : id;
     if (!item) return `<div class="card"><h3 class="mono">${esc(serial)}</h3>
       <p class="muted">Este serial no aparece en la hoja cargada.</p>
       <div class="btn-grid"><button class="btn primary" data-act="go" data-hash="#/alta/${encodeURIComponent(serial)}">Dar de alta (azul)</button>
       <button class="btn" data-act="go" data-hash="#/escanear">Volver a escanear</button></div></div>`;
 
     const actual = estadoDe(item);
-    state.seleccion = state.seleccionSerial === serial ? state.seleccion : (actual === 'PENDIENTE' ? 'OK' : actual);
-    state.seleccionSerial = serial;
-    const pr = progreso(state.jornadaId, serial) || {};
+    const claveItem = itemKey(item);
+    state.seleccion = state.seleccionSerial === claveItem ? state.seleccion : (actual === 'PENDIENTE' ? 'OK' : actual);
+    state.seleccionSerial = claveItem;
+    const pr = progreso(state.jornadaId, claveItem) || {};
     const nota = pr.novedad || item.novedad || '';
     const h = horasDe(item);
     const extraVisible = ['NOVEDAD', 'AUSENTE', 'ALTA'].includes(state.seleccion);
@@ -1024,8 +1139,8 @@
         </div>
         <input class="campo" id="horasTxt" value="${esc(pr.horasTexto || horasTexto(h))}" placeholder="Ej. una hora">
         <div class="btn-grid mt">
-          <button class="btn primary" data-act="guardar" data-serial="${esc(serial)}" data-siguiente="1">Guardar y seguir</button>
-          <button class="btn" data-act="guardar" data-serial="${esc(serial)}">Guardar y salir</button>
+          <button class="btn primary" data-act="guardar" data-serial="${esc(claveItem)}" data-siguiente="1">Guardar y seguir</button>
+          <button class="btn" data-act="guardar" data-serial="${esc(claveItem)}">Guardar y salir</button>
         </div>
         <p class="tiny muted mt">Fecha de ejecución: ${hoy()} (automática). Fecha de seguimiento: se deja en blanco.</p>
       </div>`;
@@ -1130,7 +1245,7 @@
   /** Inserta un equipo justo después del último de su área (no al final). */
   function insertarItemEnArea(item, areaId) {
     const j = jornada(); if (!j) return;
-    const viejo = j.items.findIndex((i) => i.serial === item.serial);
+    const viejo = j.items.indexOf(item);
     if (viejo >= 0) j.items.splice(viejo, 1);
     const norm = (v) => String(v || '').replace(/\s+/g, ' ').trim().toUpperCase()
       .replace(/[ÁÀÄÅ]/g, 'A').replace(/[ÉÈË]/g, 'E').replace(/[ÍÌÏ]/g, 'I')
@@ -1173,9 +1288,10 @@
     return nota;
   }
 
-  async function guardar(serial, seguir) {
-    const item = items().find((i) => i.serial === serial);
+  async function guardar(id, seguir) {
+    let item = items().find((i) => itemKey(i) === id) || items().find((i) => i.serial === id);
     if (!item) { toast('Equipo no encontrado'); return; }
+    const serial = item.serial;
     const estado = (state.seleccion && state.seleccion !== 'PENDIENTE') ? state.seleccion : estadoDe(item);
     let nota = $('#nota')?.value || '';
     if (estado === 'NOVEDAD' && !norm(nota)) { toast('Escribe cuál es la novedad'); return; }
@@ -1189,32 +1305,45 @@
       if (area) {
         if (item.areaId !== destino) {
           extra.origen = areaNombre(item.areaId);
-          item.areaId = destino; item.edificio = area.edificio; item.piso = area.piso; item.oficina = area.oficina;
-          insertarItemEnArea(item, destino); // se mueve a su área nueva, no al final
-          const cat = state.data.catalogo.find((c) => c.serial === serial);
-          if (cat) Object.assign(cat, { areaId: destino, edificio: area.edificio, piso: area.piso, oficina: area.oficina });
+          // La fila original del Excel se queda intacta y también sigue en la
+          // app. El alta azul es una fila NUEVA en el área de destino, con su
+          // propia clave, para que el Sheet no reemplace la ubicación original.
+          if (!item.nuevaUbicacion) {
+            const copia = Object.assign({}, item, {
+              key: claveNueva(serial, destino, item),
+              areaId: destino, edificio: area.edificio, piso: area.piso, oficina: area.oficina,
+              filaExcel: null, nuevaUbicacion: true,
+            });
+            delete copia.estado; delete copia.novedad;
+            insertarItemEnArea(copia, destino);
+            item = copia;
+          } else {
+            item.areaId = destino; item.edificio = area.edificio; item.piso = area.piso; item.oficina = area.oficina;
+            insertarItemEnArea(item, destino); // se agrega junto a los equipos del área nueva
+          }
         }
         nota = norm(nota) || (extra.origen ? `Reasignado desde ${extra.origen}` : `Ubicado en ${areaNombre(destino)}`);
         guardarDataset();
       }
     }
 
+    const claveItem = itemKey(item);
     const foto = $('#foto')?.files?.[0];
     if (foto) {
       const dataUrl = await new Promise((res) => {
         const fr = new FileReader(); fr.onload = () => res(fr.result); fr.readAsDataURL(foto);
       });
-      await fotoGuardar(serial, dataUrl);
+      await fotoGuardar(claveItem, dataUrl);
     }
     if (serialEquipo) item.serialEquipo = serialEquipo;
-    setEstado(serial, { estado, novedad: observacionFinal(estado, nota, item), horas, horasTexto: ht, serialEquipo, extra });
+    setEstado(claveItem, { estado, novedad: observacionFinal(estado, nota, item), horas, horasTexto: ht, serialEquipo, extra });
     vibrar(120);
     state.seleccion = null; state.seleccionSerial = null;
     if (apiUrl() && tokenSesion()) {
       // La pantalla no espera a la red: el registro ya quedó guardado en el
       // teléfono. El envío sigue en segundo plano y se reintenta solo.
       toast(`${ESTADOS[estado].label} · ${serial} · enviando…`);
-      enviarFila(serial).then((enviado) => {
+      enviarFila(claveItem).then((enviado) => {
         if (enviado) {
           if (!pendientes().length) escribir(K.firma, firmaSyncObj());
           solicitarPull(); toast(`${ESTADOS[estado].label} · ${serial} · enviado a Sheets`);
@@ -1227,33 +1356,51 @@
   }
 
   async function darDeAlta(serial) {
+    serial = norm(serial);
     const areaId = $('#altaArea')?.value;
     const area = areas().find((a) => a.id === areaId);
     if (!area) { toast('Elige una dependencia'); return; }
     const tipo = $('#altaTipo')?.value || 'OTRO';
     const { horas, horasTexto: ht } = leerHoras();
     const serialEquipo = norm($('#altaSerialEquipo')?.value || '');
-    const nota = $('#altaNota')?.value || `Equipo nuevo / ubicado en ${areaNombre(areaId)}`;
+    const nota = norm($('#altaNota')?.value) || `Equipo nuevo / ubicado en ${areaNombre(areaId)}`;
     const j = jornada();
     if (!state.data.catalogo.some((e) => e.serial === serial)) {
       state.data.catalogo.push({ serial, areaId, edificio: area.edificio, piso: area.piso, oficina: area.oficina, tipo, serialValido: /^\d+$/.test(serial), serialEquipo });
     }
     let item = j.items.find((i) => i.serial === serial);
     if (!item) {
-      item = { serial, serialEquipo, areaId, edificio: area.edificio, piso: area.piso, oficina: area.oficina, tipo,
-        estado: 'ALTA', novedad: nota, programada: '', tecnico: state.config.tecnico || j.tecnico || '',
+      item = { key: serial, serial, serialEquipo, areaId, edificio: area.edificio, piso: area.piso, oficina: area.oficina, tipo,
+        programada: '', tecnico: state.config.tecnico || j.tecnico || '',
         duracion: ht, filaExcel: null, serialValido: /^\d+$/.test(serial) };
+      insertarItemEnArea(item, areaId); // va donde está su área, no al final
     } else {
-      item.areaId = areaId; item.edificio = area.edificio; item.piso = area.piso; item.oficina = area.oficina;
+      if (item.areaId !== areaId) {
+        // Igual que en Guardar: el alta azul es una fila nueva y la original
+        // se conserva tanto en el Sheet como en el cronograma de la app.
+        if (!item.nuevaUbicacion) {
+          const copia = Object.assign({}, item, {
+            key: claveNueva(serial, areaId, item),
+            areaId, edificio: area.edificio, piso: area.piso, oficina: area.oficina,
+            filaExcel: null, nuevaUbicacion: true,
+          });
+          delete copia.estado; delete copia.novedad;
+          insertarItemEnArea(copia, areaId);
+          item = copia;
+        } else {
+          item.areaId = areaId; item.edificio = area.edificio; item.piso = area.piso; item.oficina = area.oficina;
+          insertarItemEnArea(item, areaId);
+        }
+      }
       item.tipo = tipo; if (serialEquipo) item.serialEquipo = serialEquipo;
     }
-    insertarItemEnArea(item, areaId); // va donde está su área, no al final
     state.areaActual = areaId;
-    setEstado(serial, { estado: 'ALTA', novedad: nota, horas, horasTexto: ht, serialEquipo });
+    const claveItem = itemKey(item);
+    setEstado(claveItem, { estado: 'ALTA', novedad: nota, horas, horasTexto: ht, serialEquipo });
     guardarDataset(); vibrar(120);
     if (apiUrl() && tokenSesion()) {
       toast('Agregado en azul · enviando…');
-      enviarFila(serial).then((enviado) => {
+      enviarFila(claveItem).then((enviado) => {
         if (enviado) {
           if (!pendientes().length) escribir(K.firma, firmaSyncObj());
           solicitarPull(); toast('Agregado en azul · enviado a Sheets');
@@ -1262,7 +1409,7 @@
     } else {
       toast('Agregado en azul');
     }
-    go('#/equipo/' + encodeURIComponent(serial));
+    go('#/equipo/' + encodeURIComponent(claveItem));
   }
 
   /** Al escanear: solo trae cambios (o reenvía la cola). Nada de POST completo. */
@@ -1282,7 +1429,7 @@
     if (item) {
       // El área actual es la dependencia que se está recorriendo, no la del equipo.
       state.seleccion = null; state.seleccionSerial = null;
-      go('#/equipo/' + encodeURIComponent(item.serial));
+      go('#/equipo/' + encodeURIComponent(itemKey(item)));
     } else {
       vibrar([60, 60, 60]); toast('Serial no está en la hoja cargada');
       go('#/alta/' + encodeURIComponent(t));
@@ -1464,6 +1611,7 @@
           const data = JSON.parse(await f.text());
           if (!data.jornadas?.length) throw new Error('JSON sin jornadas');
           state.data = data; state.archivoMeta = null;
+          normalizarClaves();
           localStorage.removeItem(K.archivo); guardarDataset();
           go('#/inicio'); location.reload(); return;
         }
@@ -1495,6 +1643,7 @@
       const blob = await archivoLeer();
       if (!blob) throw new Error('Falta el archivo');
       state.data = parseXlsx(await blob.arrayBuffer(), nombre);
+      normalizarClaves();
       state.archivoMeta = { nombre: state.archivoMeta?.nombre || 'cronograma.xlsx', hoja: nombre };
       state.config.hoja = nombre;          // la app siempre apuntará a esta hoja
       escribir(K.config, state.config);
@@ -1523,6 +1672,7 @@
       edificio: /edificio|sede|bloque/i, piso: /piso|nivel/i, oficina: /oficina|dependencia|area/i,
       serial: /serial\s*(udes|inventario)|numero\s*de\s*inventario|n[ií]mero\s*de\s*inventario/i,
       serialEquipo: /serial\s*del\s*equipo|serial\s*equipo|serial\s*de\s*f[aá]brica|service\s*tag/i,
+      clave: /clave\s*registro|clave\s*de\s*registro/i,
       tipo: /tipo.*equipo|equipo/i, programada: /fecha.*programada|programad/i,
       ejecutada: /fecha.*ejecutada|ejecutad/i, tecnico: /tecnico|técnico/i, semestre: /semestre/i,
       duracion: /tiempo|duracion|duración/i, seguimiento: /seguimiento/i, observaciones: /observacion|observación|novedad/i,
@@ -1532,7 +1682,7 @@
       const h = val(fila, c);
       if (!h) continue;
       for (const [k, re] of Object.entries(patrones)) {
-        if (re.test(h) && (k === 'serialEquipo' || map[k] === COLUMNAS_POR_DEFECTO[k])) map[k] = c;
+        if (re.test(h) && (k === 'serialEquipo' || k === 'clave' || map[k] === COLUMNAS_POR_DEFECTO[k])) map[k] = c;
       }
     }
     return map;
@@ -1586,7 +1736,7 @@
       else if (color === '92D050' || color === '70AD47') estado = 'OK';
       if (!cat[s]) cat[s] = { serial: s, serialEquipo, areaId, edificio, piso, oficina, tipo, serialValido: valido };
       else if (serialEquipo && !cat[s].serialEquipo) cat[s].serialEquipo = serialEquipo;
-      items.push({ serial: s, serialEquipo, areaId, edificio, piso, oficina, tipo, estado,
+      items.push({ key: val(r, col.clave) || s, serial: s, serialEquipo, areaId, edificio, piso, oficina, tipo, estado,
         novedad: estado === 'NOVEDAD' ? obs : '', programada: val(r, col.programada).slice(0, 10),
         ejecutada: val(r, col.ejecutada).slice(0, 10), tecnico: val(r, col.tecnico),
         semestre: val(r, col.semestre), duracion: val(r, col.duracion), filaExcel: r + 1, serialValido: valido });
@@ -1603,6 +1753,135 @@
       alertas,
       resumen: { equiposUnicos: Object.keys(cat).length, areas: Object.keys(areas).length, jornadas: 1, registros: items.length, alertas: alertas.length },
     };
+  }
+
+  /** Detecta las columnas de una pestaña que llega como matriz de valores. */
+  function columnasDesdeValores(valores, dadas) {
+    if (dadas && typeof dadas.serial === 'number' && typeof dadas.headerRow === 'number') {
+      return { ...COLUMNAS_POR_DEFECTO, ...dadas };
+    }
+    const map = { ...COLUMNAS_POR_DEFECTO };
+    let fila = -1;
+    for (let r = 0; r < Math.min(valores.length, 16); r++) {
+      if ((valores[r] || []).some((v) => /serial/i.test(String(v ?? '')))) { fila = r; break; }
+    }
+    if (fila < 0) return map;
+    map.headerRow = fila;
+    const patrones = {
+      edificio: /edificio|sede|bloque/i, piso: /piso|nivel/i, oficina: /oficina|dependencia|area/i,
+      serial: /serial\s*(udes|inventario)|numero\s*de\s*inventario|n[ií]mero\s*de\s*inventario/i,
+      serialEquipo: /serial\s*del\s*equipo|serial\s*equipo|serial\s*de\s*f[aá]brica|service\s*tag/i,
+      clave: /clave\s*registro|clave\s*de\s*registro/i,
+      tipo: /tipo.*equipo|equipo/i, programada: /fecha.*programada|programad/i,
+      ejecutada: /fecha.*ejecutada|ejecutad/i, tecnico: /tecnico|técnico/i, semestre: /semestre/i,
+      duracion: /tiempo|duracion|duración/i, seguimiento: /seguimiento/i,
+      observaciones: /observacion|observación|novedad/i,
+    };
+    (valores[fila] || []).forEach((h, c) => {
+      if (!h) return;
+      for (const [k, re] of Object.entries(patrones)) {
+        if (re.test(String(h)) && (k === 'serialEquipo' || k === 'clave' || map[k] === COLUMNAS_POR_DEFECTO[k])) map[k] = c;
+      }
+    });
+    return map;
+  }
+
+  /** Reconstruye el cronograma local desde la pestaña del usuario en Sheets. */
+  function dataDesdeSheet(r) {
+    const valores = Array.isArray(r?.valores) ? r.valores : [];
+    if (!valores.length) return null;
+    const hojaNombre = norm(r.hoja) || 'Google Sheet';
+    const col = columnasDesdeValores(valores, r.columnas);
+    const areas = {}, items = [], alertas = [], cat = {}, vistos = {};
+    let ed = '', pi = '', of = '';
+    for (let r0 = col.headerRow + 1; r0 < valores.length; r0++) {
+      const fila = valores[r0] || [];
+      const val = (c) => (c >= 0 && c < fila.length ? norm(fila[c]) : '');
+      const rawE = val(col.edificio), rawP = val(col.piso), rawO = val(col.oficina);
+      if (rawE) ed = rawE;
+      if (rawP) pi = rawP;
+      if (rawO) of = rawO;
+      const edificio = ed, piso = pi, oficina = of;
+      const serial = val(col.serial), tipo = val(col.tipo), serialEquipo = val(col.serialEquipo);
+      if (!serial && !tipo && !rawO && !rawE && !rawP) continue;
+      const valido = /^\d{9,16}$/.test(serial);
+      if (!valido) {
+        alertas.push({ jornada: hojaNombre, fila: r0 + 1, serial, motivo: 'Serial no numérico o vacío' });
+        continue;
+      }
+      let key = val(col.clave) || serial;
+      if (vistos[key]) key = key + '#' + (r0 + 1);
+      vistos[key] = true;
+      const reubicado = key !== serial;
+      const areaId = clave([edificio, piso, oficina].join('|')) || 'sin-area';
+      areas[areaId] ||= { id: areaId, edificio, piso, oficina };
+      const obs = val(col.observaciones);
+      if (!cat[serial]) {
+        cat[serial] = { serial, serialEquipo, areaId, edificio, piso, oficina, tipo, serialValido: valido };
+      } else if (serialEquipo && !cat[serial].serialEquipo) cat[serial].serialEquipo = serialEquipo;
+      items.push({
+        key, serial, serialEquipo, areaId, edificio, piso, oficina, tipo, estado: 'PENDIENTE',
+        nuevaUbicacion: reubicado,
+        novedad: '', programada: val(col.programada).slice(0, 10),
+        ejecutada: val(col.ejecutada).slice(0, 10), tecnico: val(col.tecnico),
+        semestre: val(col.semestre), duracion: val(col.duracion),
+        filaExcel: r0 + 1, serialValido: valido,
+      });
+    }
+    if (!items.length) return null;
+    const anio = (hojaNombre.match(/\d{4}/) || [new Date().getFullYear()])[0];
+    const sem = (hojaNombre.match(/[AB]$/i) || [''])[0].toUpperCase();
+    return {
+      generado: hora(), fuente: hojaNombre + ' · Google Sheet', columnas: col,
+      areas: Object.values(areas), catalogo: Object.values(cat),
+      jornadas: [{ id: clave(hojaNombre), nombre: `Preventivo ${sem} ${anio}`.trim(), semestre: sem, anio,
+        tecnico: items.find((i) => i.tecnico)?.tecnico || '', items }],
+      alertas,
+      resumen: { equiposUnicos: Object.keys(cat).length, areas: Object.keys(areas).length,
+        jornadas: 1, registros: items.length, alertas: alertas.length },
+    };
+  }
+
+  /** Al entrar en un teléfono sin cronograma, se toma el que ya está en su pestaña. */
+  async function restaurarDesdeSheet() {
+    if (!state.sesion || !tokenSesion() || state.data || state.restaurando) return false;
+    state.restaurando = true;
+    render();
+    try {
+      const r = await jsonpApi({ accion: 'datos', token: tokenSesion() });
+      if (!r?.ok) {
+        if (!r?.caducada) toast(r?.error || 'No se pudo recuperar tu cronograma');
+        return false;
+      }
+      if (!Array.isArray(r.valores)) {
+        toast('Actualiza la parte del servidor para recuperar tu cronograma automáticamente.');
+        return false;
+      }
+      if (r.vacia || !r.valores.length) return false;
+      const data = dataDesdeSheet(r);
+      if (!data) return false;
+      state.data = data;
+      state.jornadaId = data.jornadas[0].id;
+      state.archivoMeta = null;
+      state.config.hoja = norm(r.hoja) || state.config.hoja;
+      escribir(K.config, state.config);
+      escribir(K.jornada, state.jornadaId);
+      state.progress[state.jornadaId] ||= {};
+      normalizarClaves();
+      guardarDataset();
+      aplicarCambiosSheet({ ok: true, version: r.version, hoja: r.hoja,
+        filas: r.filas || [], generado: r.generado, columnas: r.columnas });
+      toast('Cronograma recuperado de tu pestaña ' + (r.hoja || ''));
+      return true;
+    } catch (e) {
+      console.warn(e);
+      if (!/conectar/i.test(e.message || '')) toast('No se pudo recuperar: ' + e.message);
+      return false;
+    } finally {
+      state.restaurando = false;
+      render();
+      setTimeout(() => sincronizarAuto(), 500);
+    }
   }
 
   /* ---------------- informe final ---------------- */
@@ -1731,10 +2010,12 @@
       const grupos = new Map();
       const usadas = {};
       for (const it of items()) {
-        const pr = progreso(j.id, it.serial) || {};
+        const pr = progreso(j.id, itemKey(it)) || {};
         const est = pr.registrado ? pr.estado : 'PENDIENTE';
         if (est === 'PENDIENTE') continue;
-        const fila = filaPorSerial[digitos(it.serial)];
+        // Un equipo reubicado conserva su fila original intacta y se escribe
+        // como fila nueva dentro del área de destino.
+        const fila = it.nuevaUbicacion ? 0 : filaPorSerial[digitos(it.serial)];
         if (fila && !usadas[fila]) {
           usadas[fila] = true;
           escribirFila(ws.getRow(fila), it, pr, est);
@@ -1805,7 +2086,7 @@
       res.getCell(7, 1).font = { bold: true };
 
       const buf = await wb.xlsx.writeBuffer();
-      descargar(buf, `informe_${j.id}_${hoy()}.xlsx`,
+      await guardarArchivo(buf, `informe_${j.id}_${hoy()}.xlsx`,
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
       toast(`Informe listo · ${registrados} equipos`);
     } catch (e) {
@@ -1816,10 +2097,10 @@
     }
   }
 
-  function exportar() {
+  async function exportar() {
     const j = jornada(); if (!j) return;
     const filas = items().map((i) => {
-      const pr = progreso(j.id, i.serial) || {};
+      const pr = progreso(j.id, itemKey(i)) || {};
       const est = pr.estado || i.estado || 'PENDIENTE';
       return { Jornada: j.nombre, Serial: i.serial, Edificio: i.edificio, Piso: i.piso, Oficina: i.oficina,
         Tipo: i.tipo, Estado: est, EstadoTexto: ESTADOS[est]?.label || est,
@@ -1833,7 +2114,10 @@
       filas.filter((f) => ['ALTA', 'AUSENTE'].includes(f.Estado))), 'Cambios');
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(
       (state.data.alertas || []).map((a) => ({ Jornada: a.jornada, Fila: a.fila, Serial: a.serial, Motivo: a.motivo }))), 'Alertas');
-    XLSX.writeFile(wb, `control_${j.id}_${hoy()}.xlsx`); toast('Planilla de control descargada');
+    const buf = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
+    await guardarArchivo(buf, `control_${j.id}_${hoy()}.xlsx`,
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    toast('Planilla de control lista');
   }
 
   function filaPayload(i, pr, j, soloRegistrados) {
@@ -1841,7 +2125,8 @@
     // El color verde del Excel original NO significa que el equipo fue ejecutado.
     const est = soloRegistrados ? (pr?.registrado ? pr.estado : 'PENDIENTE')
       : (pr?.estado || i.estado || 'PENDIENTE');
-    return { serial: i.serial, serialEquipo: norm(pr?.serialEquipo || i.serialEquipo || ''), estado: est, edificio: i.edificio, piso: i.piso, oficina: i.oficina,
+    return { serial: i.serial, clave: itemKey(i), nuevaUbicacion: !!i.nuevaUbicacion,
+      serialEquipo: norm(pr?.serialEquipo || i.serialEquipo || ''), estado: est, edificio: i.edificio, piso: i.piso, oficina: i.oficina,
       tipo: i.tipo, programada: i.programada || '', semestre: i.semestre || j.semestre || '',
       fecha: est === 'PENDIENTE' ? '' : (pr?.fecha || hoy()),
       tecnico: pr?.tecnico || state.config.tecnico || j.tecnico || '',
@@ -1869,7 +2154,7 @@
     const prs = state.progress[j.id] || {};
     const out = [];
     for (const i of items()) {
-      const pr = prs[i.serial];
+      const pr = prs[itemKey(i)];
       if (!pr?.registrado) continue;
       out.push(filaPayload(i, pr, j, true));
     }
@@ -1881,10 +2166,11 @@
     return [f.estado, norm(f.fecha), norm(f.horasTexto), norm(f.observaciones), norm(f.serialEquipo)].join('~');
   }
 
-  /** Guardamos la huella POR SERIAL para reenviar solo lo que cambió. */
+  /** Guardamos la huella POR CLAVE para reenviar solo lo que cambió.
+   *  La clave distingue la fila original de un alta reubicada con el mismo serial. */
   function firmaSyncObj() {
     const out = {};
-    filasActuales().forEach((f) => { out[f.serial] = firmaFilaSheet(f); });
+    filasActuales().forEach((f) => { out[f.clave] = firmaFilaSheet(f); });
     return out;
   }
 
@@ -1893,8 +2179,8 @@
     const guardada = leer(K.firma, null);
     if (!guardada || typeof guardada !== 'object' || Array.isArray(guardada)) return actuales;
     const firma = {};
-    actuales.forEach((f) => { firma[f.serial] = firmaFilaSheet(f); });
-    return actuales.filter((f) => guardada[f.serial] !== firma[f.serial]);
+    actuales.forEach((f) => { firma[f.clave] = firmaFilaSheet(f); });
+    return actuales.filter((f) => guardada[f.clave] !== firma[f.clave]);
   }
 
   /** Convierte la hoja original del Excel en un payload que Apps Script puede recrear. */
@@ -1968,30 +2254,33 @@
   function limpiarPendiente(serial) { escribir(K.pendiente, pendientes().filter((s) => s !== serial)); }
 
   /** Envía UN solo equipo al Google Sheet en cuanto se guarda. Devuelve true si llegó. */
-  async function enviarFila(serial) {
+  async function enviarFila(id) {
     const url = apiUrl();
     if (!url || !tokenSesion()) return false;
     const j = jornada();
-    const item = items().find((i) => i.serial === serial);
+    const item = items().find((i) => itemKey(i) === id) || items().find((i) => i.serial === id);
     if (!item) return false;
+    const claveItem = itemKey(item);
     try {
       await postSheet(url, JSON.stringify({ token: tokenSesion(),
         hoja: hojaRemota(), jornada: j.id, fecha: hora(),
         tecnico: state.config.tecnico || j.tecnico || '', columnas: columnas(),
-        total: items().length, modo: 'fila', filas: [filaPayload(item, progreso(j.id, serial), j, true)] }));
-      limpiarPendiente(serial);
+        total: items().length, modo: 'fila', filas: [filaPayload(item, progreso(j.id, claveItem), j, true)] }));
+      limpiarPendiente(claveItem);
       return true;
-    } catch (e) { marcarPendiente(serial); return false; }
+    } catch (e) { marcarPendiente(claveItem); return false; }
   }
 
   /** Reenvía toda la cola en UN solo POST en vez de uno por serial. */
   async function reintentarPendientes() {
     const url = apiUrl();
-    const lista = pendientes().filter((s) => items().some((i) => i.serial === s));
+    const lista = pendientes().filter((s) => items().some((i) => itemKey(i) === s || i.serial === s));
     if (!url || !tokenSesion() || !lista.length) return;
     const j = jornada(); if (!j) return;
-    const filas = lista.map((s) => filaPayload(items().find((i) => i.serial === s),
-      progreso(j.id, s), j, true));
+    const filas = lista.map((s) => {
+      const it = items().find((i) => itemKey(i) === s) || items().find((i) => i.serial === s);
+      return filaPayload(it, progreso(j.id, itemKey(it)), j, true);
+    });
     try {
       await postSheet(url, JSON.stringify({ token: tokenSesion(),
         hoja: hojaRemota(), jornada: j.id, fecha: hora(),
@@ -2067,43 +2356,69 @@
 
     // No sobrescribimos lo que todavía no se envió, pero SÍ traemos el resto
     // de cambios del Sheet (por ejemplo un azul nuevo en otro serial).
-    const locales = new Set((pendientes() || []).concat(filasCambiantes().map((f) => f.serial)));
+    const locales = new Set((pendientes() || []).concat(filasCambiantes().map((f) => f.clave)));
 
     const areaPorFila = (f) => {
       const u = (v) => norm(v).toUpperCase();
-      return areas().find((a) =>
+      const enc = areas().find((a) =>
         (!u(f.edificio) || u(a.edificio) === u(f.edificio)) &&
         (!u(f.piso) || u(a.piso) === u(f.piso)) &&
-        (!u(f.oficina) || u(a.oficina) === u(f.oficina))) || areas()[0] || null;
+        (!u(f.oficina) || u(a.oficina) === u(f.oficina)));
+      if (enc) return enc;
+      if (!u(f.edificio) && !u(f.piso) && !u(f.oficina)) return areas()[0] || null;
+      // Un alta pudo crear un área que este teléfono todavía no conoce.
+      const areaId = clave([f.edificio, f.piso, f.oficina].join('|')) || 'sin-area';
+      let nueva = areas().find((a) => a.id === areaId);
+      if (!nueva) {
+        nueva = { id: areaId, edificio: f.edificio || '', piso: f.piso || '', oficina: f.oficina || '' };
+        (state.data.areas ||= []).push(nueva);
+      }
+      return nueva;
+    };
+
+    // La clave interna distingue una fila original de un alta con el mismo serial.
+    const buscarItem = (f) => {
+      const k = norm(f.clave) || norm(f.serial);
+      const porClave = j.items.find((i) => itemKey(i) === k);
+      if (porClave) return porClave;
+      if (!k || k === norm(f.serial)) {
+        return j.items.find((i) => !i.nuevaUbicacion && itemKey(i) === norm(f.serial)) || null;
+      }
+      return null;
     };
 
     let cambios = 0, omitidos = 0;
     todas.forEach((f) => {
       if (!f.estado) return;
-      if (locales.has(f.serial)) { omitidos++; return; }
+      const claveFila = norm(f.clave) || norm(f.serial);
+      if (!claveFila) return;
+      if (locales.has(claveFila)) { omitidos++; return; }
       if (f.estado === 'PENDIENTE') {
-        const item = j.items.find((i) => i.serial === f.serial);
+        const item = buscarItem(f);
+        const k = item ? itemKey(item) : claveFila;
         const filaSheet = Number(f.fila) || 0;
         if (item && filaSheet && item.filaExcel !== filaSheet) {
           item.filaExcel = filaSheet; cambios++;
         }
-        const pr = state.progress[j.id][f.serial];
+        const pr = state.progress[j.id][k];
         if (item && pr?.registrado) {
-          delete state.progress[j.id][f.serial];
+          delete state.progress[j.id][k];
           delete item.estado;
           item.novedad = '';
           cambios++;
         }
         return;
       }
-      let item = j.items.find((i) => i.serial === f.serial);
+      let item = buscarItem(f);
       let nuevo = false;
       // Un serial nuevo pintado en el Sheet también debe entrar a la app.
       if (!item && /^\d{6,}$/.test(digitos(f.serial))) {
         const area = areaPorFila(f);
         if (!area) return;
         const areaId = area.id;
-        item = { serial: f.serial, serialEquipo: norm(f.serialEquipo), areaId, edificio: f.edificio || area.edificio || '',
+        const reubicado = claveFila !== norm(f.serial);
+        item = { key: claveFila, serial: f.serial, nuevaUbicacion: reubicado,
+          serialEquipo: norm(f.serialEquipo), areaId, edificio: f.edificio || area.edificio || '',
           piso: f.piso || area.piso || '', oficina: f.oficina || area.oficina || '',
           tipo: f.tipo || 'OTRO', programada: '', tecnico: f.tecnico || '',
           duracion: f.horasTexto || '', filaExcel: Number(f.fila) || null, serialValido: true };
@@ -2115,13 +2430,14 @@
         nuevo = true;
       }
       if (!item) return;
+      const k = itemKey(item);
       // La fila del Sheet pudo cambiar cuando se insertaron altas arriba:
       // guardarla evita que el informe local escriba en filas viejas.
       const filaSheet = Number(f.fila) || 0;
       if (filaSheet && item.filaExcel !== filaSheet) {
         item.filaExcel = filaSheet; cambios++;
       }
-      const pr = state.progress[j.id][f.serial];
+      const pr = state.progress[j.id][k];
       const firma = firmaFilaSheet(f);
       if (!nuevo && pr?.sheetFirma === firma) return; // ya se aplicó esta misma fila
       const cambiaEstado = nuevo || !pr || pr.estado !== f.estado;
@@ -2132,7 +2448,7 @@
       if (serialEquipo) item.serialEquipo = serialEquipo;
       const novedad = norm(f.observaciones)
         || (cambiaEstado ? observacionFinal(f.estado, '', item) : (pr?.novedad || ''));
-      state.progress[j.id][f.serial] = {
+      state.progress[j.id][k] = {
         estado: f.estado,
         novedad: novedad,
         horas: h || (pr?.horas || 1),
@@ -2202,7 +2518,7 @@
         msg = 'No se pudo enviar: ' + e.message;
         // Si falla el envío, esos seriales quedan en cola para reintentarlos.
         const p = pendientes();
-        filas.forEach((f) => { if (p.indexOf(f.serial) === -1) p.push(f.serial); });
+        filas.forEach((f) => { if (p.indexOf(f.clave) === -1) p.push(f.clave); });
         escribir(K.pendiente, p);
       }
       escribir(K.sync, { hora: hora(), ok: ok, cambios: 0, enviadas: filas.length });
@@ -2287,6 +2603,7 @@
         break;
       }
       case 'entrar': await hacerLogin(); break;
+      case 'login-otra': state.loginManual = true; render(); break;
       case 'entrar-guardado': await entrarRapidoGuardado(); break;
       case 'entrar-huella': await entrarConBiometria(); break;
       case 'activar-huella': await activarBiometriaRecordada(); break;
@@ -2323,6 +2640,64 @@
         'Usuario creado. Su contraseña inicial es la cédula.',
         (lista) => lista.some((u) => u.usuario === usuario)
           ? '' : 'No se creó la cuenta. Revisa la cédula y la fecha, o si el alias ya existe.');
+        break;
+      }
+      case 'admin-editar': state.adminEdit = b.dataset.usuario; render(); break;
+      case 'admin-edit-cancel': state.adminEdit = null; render(); break;
+      case 'admin-edit-save': {
+        const u = (state.adminUsuarios || []).find((x) => x.usuario === state.adminEdit);
+        if (!u) { state.adminEdit = null; render(); return toast('Esa cuenta ya no existe.'); }
+        const esPropia = u.usuario === state.sesion?.usuario;
+        const nuevoUsuario = norm($('#edUsuario')?.value).toLowerCase().replace(/\s+/g, '');
+        const nombre = norm($('#edNombre')?.value);
+        const cedula = digitos($('#edCedula')?.value || '');
+        const fecha = $('#edFecha')?.value || '';
+        const rol = $('#edRol')?.value || u.rol;
+        if (!/^[a-z0-9._-]{3,30}$/.test(nuevoUsuario)) return toast('Alias: 3 a 30 letras, números, punto, guion o _');
+        if (cedula && cedula.length < 6) return toast('Escribe una cédula válida');
+        const params = { accion: 'admin_editar', usuario: u.usuario, nombre, nuevoUsuario };
+        if (cedula) params.cedula = cedula;
+        if (fecha) params.fecha = fecha;
+        if (!esPropia) params.rol = rol;
+        const cambiaAliasPropio = esPropia && nuevoUsuario !== u.usuario;
+        await adminEnviar(params, 'Cuenta actualizada.', (lista) => {
+          const encontrada = lista.find((x) => x.usuario === nuevoUsuario);
+          if (!encontrada) return 'No se actualizó la cuenta. Revisa el alias o los datos.';
+          const rolEsperado = esPropia ? u.rol : rol;
+          if (encontrada.rol !== rolEsperado) return 'El rol no se pudo cambiar: debe quedar al menos un administrador activo.';
+          return '';
+        });
+        state.adminEdit = null;
+        if (cambiaAliasPropio) {
+          cerrarSesion('Alias actualizado. Entra de nuevo con tu nuevo usuario.');
+          return;
+        }
+        render();
+        break;
+      }
+      case 'admin-rol': {
+        const usuario = b.dataset.usuario;
+        const rol = b.dataset.rol === 'admin' ? 'admin' : 'user';
+        if (!confirm(rol === 'admin'
+          ? `¿Dar permisos de administrador a @${usuario}?`
+          : `¿Quitar permisos de administrador a @${usuario}?`)) break;
+        await adminEnviar({ accion: 'admin_rol', usuario, rol },
+          rol === 'admin' ? 'Ahora es administrador.' : 'Ahora es usuario normal.',
+          (lista) => {
+            const u = lista.find((x) => x.usuario === usuario);
+            if (!u) return 'No se pudo cambiar: esa cuenta ya no existe.';
+            return u.rol === rol ? '' : 'No se pudo cambiar el rol: debe quedar al menos un administrador activo.';
+          });
+        break;
+      }
+      case 'admin-eliminar': {
+        const usuario = b.dataset.usuario;
+        if (!confirm(`¿Eliminar la cuenta @${usuario}? Su pestaña quedará oculta como respaldo, pero la cuenta dejará de existir.`)) break;
+        await adminEnviar({ accion: 'admin_eliminar', usuario }, 'Usuario eliminado.',
+          (lista) => lista.some((u) => u.usuario === usuario)
+            ? 'No se eliminó la cuenta: puede que sea la tuya o el último administrador activo.' : '');
+        if (state.adminEdit === usuario) state.adminEdit = null;
+        render();
         break;
       }
       case 'admin-reset':
@@ -2397,7 +2772,7 @@
       case 'subir': importar('xlsx'); break;
       case 'elegir-hoja': await usarHoja(b.dataset.nombre); break;
       case 'informe': await generarInforme(); break;
-      case 'exportar': exportar(); break;
+      case 'exportar': await exportar(); break;
       case 'sincronizar': await sincronizar(); break;
       case 'limpiar-cache': {
         try { const rs = await navigator.serviceWorker?.getRegistrations?.() || [];
@@ -2483,6 +2858,9 @@
   (async () => {
     await limpiarCacheApk();
     await cargar(); render();
+    // Si es un teléfono nuevo (o se limpiaron los datos) pero la cuenta ya
+    // tiene su cronograma en la pestaña del Sheet, se recupera solo.
+    if (state.sesion && tokenSesion() && !state.data) await restaurarDesdeSheet();
     detectarBiometria().then(() => { if (state.ruta === '#/login' || partes()[0] === 'cuenta') render(); }).catch(() => {});
     setTimeout(() => sincronizarAuto(), 1500); // sincroniza al abrir la APK
     if ('serviceWorker' in navigator && !esApk()) {

@@ -159,6 +159,16 @@
   Sheet.prototype.setFrozenRows = function () { return this; };
   Sheet.prototype.setColumnWidth = function () { return this; };
   Sheet.prototype.setRowHeight = function () { return this; };
+  Sheet.prototype.deleteRow = function (fila) {
+    this.vals.splice(fila - 1, 1);
+    this.bg.splice(fila - 1, 1);
+    this.font.splice(fila - 1, 1);
+    this.merges.forEach((m) => {
+      if (m.r0 >= fila) { m.r0--; m.r1--; }
+      else if (m.r1 >= fila) m.r1--;
+    });
+    return this;
+  };
 
   function SS(id) { this.id = id; this.sheets = []; }
   SS.prototype.getId = function () { return this.id; };
@@ -351,6 +361,48 @@
       r.ok && inserts === 2 && danielHoja.vals[6][3] === '88888888' && danielHoja.vals[7][3] === '55555555',
       JSON.stringify({ r, inserts, filas: danielHoja.vals.map((f) => f[3]) }));
 
+    /* 5b. Alta azul de un equipo que ya existía en otra dependencia: se inserta
+     * una fila nueva con clave propia y la fila original queda intacta. */
+    const filaOriginal = danielHoja.vals.findIndex((f) => String(f[3]) === '11111111');
+    const valsOriginal = JSON.stringify(danielHoja.vals[filaOriginal]);
+    const fondoOriginal = JSON.stringify(danielHoja.bg[filaOriginal]);
+    const insertsAntesReubicar = inserts;
+    const reubicada = { serial: '11111111', clave: '11111111#NUEVA', nuevaUbicacion: true,
+      estado: 'ALTA', edificio: 'B1', piso: '', oficina: 'Of3', tipo: 'PC',
+      fecha: '2026-11-20 12:30', tecnico: 'DANIEL', semestre: 'B',
+      horasTexto: 'una hora', observaciones: 'Reasignado desde A1 · Of1', seguimiento: '' };
+    r = post(Object.assign({}, base, { filas: [reubicada] }));
+    const filaNueva = danielHoja.vals.findIndex((f, i) => i !== filaOriginal
+      && String(f[3]) === '11111111' && String(f[13]) === '11111111#NUEVA');
+    ok('alta reubicada inserta fila nueva sin mover la original',
+      r.ok && inserts === insertsAntesReubicar + 1 && filaNueva > 0
+      && JSON.stringify(danielHoja.vals[filaOriginal]) === valsOriginal
+      && JSON.stringify(danielHoja.bg[filaOriginal]) === fondoOriginal,
+      JSON.stringify({ r, filaOriginal, filaNueva, inserts,
+        original: danielHoja.vals[filaOriginal], nueva: danielHoja.vals[filaNueva] }));
+    ok('la fila original conserva su color y la nueva queda azul',
+      danielHoja.bg[filaOriginal][3].toLowerCase() === JSON.parse(fondoOriginal)[3].toLowerCase()
+      && danielHoja.bg[filaNueva][3].toLowerCase() === '#00b0f0',
+      JSON.stringify({ original: danielHoja.bg[filaOriginal][3], nueva: danielHoja.bg[filaNueva][3] }));
+    const antesRepetir = danielHoja.getLastRow();
+    r = post(Object.assign({}, base, { filas: [Object.assign({}, reubicada, { observaciones: 'Actualizado' })] }));
+    ok('reenviar la fila reubicada la actualiza sin duplicar',
+      r.ok && danielHoja.getLastRow() === antesRepetir && inserts === insertsAntesReubicar + 1
+      && JSON.stringify(danielHoja.vals[filaOriginal]) === valsOriginal,
+      JSON.stringify({ filas: danielHoja.getLastRow(), inserts,
+        original: danielHoja.vals[filaOriginal] }));
+
+    /* 5c. La pestaña completa se puede recuperar al instalar en un teléfono nuevo. */
+    r = get({ accion: 'datos', token: danielToken });
+    const filaDatos = (r.valores || []).find((f) => String(f[3]) === '11111111');
+    ok('accion=datos devuelve valores completos y columnas de la app',
+      r.ok && Array.isArray(r.valores) && r.valores.length >= 6 && r.columnas
+      && r.columnas.serial === 3 && r.columnas.headerRow === 0 && !!filaDatos,
+      JSON.stringify({ ok: r.ok, filas: (r.valores || []).length, columnas: r.columnas }));
+    ok('accion=datos incluye la clave de la fila nueva',
+      (r.valores || []).some((f) => String(f[13]) === '11111111#NUEVA'),
+      JSON.stringify((r.valores || []).map((f) => f[13])));
+
     /* 6. Aislamiento: el token manda, no la hoja que pida la app. */
     const antesOtra = JSON.stringify(ss.getSheetByName('otro').vals);
     r = post(Object.assign({}, base, { hoja: 'otro', filas: [{ serial: '77777777', estado: 'OK',
@@ -507,6 +559,41 @@
       && ss.getSheetByName('otro').vals[0][0] === 'SENTINEL-OTRO', JSON.stringify({ r, otra: ss.getSheetByName('otro')?.vals }));
     r = get({ accion: 'login', usuario: 'otro', pass: sha('44445555') });
     ok('el usuario entra a su pestaña con sufijo', r.ok && r.hoja === 'otro-2', JSON.stringify(r));
+
+    /* 9. Panel admin completo: editar datos, cambiar rol y eliminar. */
+    r = post({ accion: 'admin_editar', token: adminToken, usuario: 'carla', nuevoUsuario: 'carla2',
+      nombre: 'Carla Editada', cedula: '99998888', fecha: '2024-02-03' });
+    ok('admin edita nombre, cédula, fecha y alias', r.ok && r.usuario === 'carla2'
+      && r.nombre === 'Carla Editada', JSON.stringify(r));
+    ok('la pestaña del usuario editado no se pierde', !!ss.getSheetByName('carla'),
+      JSON.stringify(ss.sheets.map((s) => s.nombre)));
+    r = get({ accion: 'login', usuario: 'carla2', pass: sha('carla-1') });
+    ok('el nuevo alias entra con la misma contraseña', r.ok && r.usuario === 'carla2', JSON.stringify(r));
+    r = post({ accion: 'admin_reset', token: adminToken, usuario: 'carla2' });
+    ok('reset usa la cédula nueva', r.ok && r.claveInicial === '99998888', JSON.stringify(r));
+    r = get({ accion: 'login', usuario: 'carla2', pass: sha('99998888') });
+    ok('entra con la cédula nueva después del reset', r.ok && r.usuario === 'carla2', JSON.stringify(r));
+
+    r = post({ accion: 'admin_rol', token: adminToken, usuario: 'maria2', rol: 'admin' });
+    ok('admin cambia el rol a administrador', r.ok && r.rol === 'admin', JSON.stringify(r));
+    r = get({ accion: 'admin_usuarios', token: adminToken });
+    ok('la lista refleja el nuevo rol',
+      (r.usuarios || []).some((u) => u.usuario === 'maria2' && u.rol === 'admin'),
+      JSON.stringify((r.usuarios || []).find((u) => u.usuario === 'maria2')));
+    r = post({ accion: 'admin_rol', token: adminToken, usuario: 'maria2', rol: 'user' });
+    ok('admin vuelve a quitar el rol', r.ok && r.rol === 'user', JSON.stringify(r));
+    r = post({ accion: 'admin_rol', token: adminToken, usuario: 'admin', rol: 'user' });
+    ok('el admin no puede quitarse su propio rol', !r.ok && /ti mismo|propio/i.test(r.error || ''), JSON.stringify(r));
+    r = post({ accion: 'admin_eliminar', token: adminToken, usuario: 'admin' });
+    ok('el admin no puede eliminar su propia cuenta', !r.ok && /propia/i.test(r.error || ''), JSON.stringify(r));
+    r = post({ accion: 'admin_eliminar', token: adminToken, usuario: 'otro' });
+    ok('admin elimina la cuenta y respalda su pestaña', r.ok && !!r.respaldo
+      && !(get({ accion: 'admin_usuarios', token: adminToken }).usuarios || []).some((u) => u.usuario === 'otro')
+      && !!ss.getSheetByName(r.respaldo),
+      JSON.stringify(r));
+    ok('eliminar no toca una pestaña con el nombre del alias', ss.getSheetByName('otro')
+      && ss.getSheetByName('otro').vals[0][0] === 'SENTINEL-OTRO',
+      JSON.stringify(ss.getSheetByName('otro')?.vals));
 
     // Un Excel vacío o una pestaña borrada no deben destruir datos.
     r = get({ accion: 'login', usuario: 'daniel', pass: sha('12345678') });

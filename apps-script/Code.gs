@@ -19,7 +19,7 @@
  *    Ejecutar como: Yo > Acceso: Cualquier persona con el enlace.
  * 4) Pega la URL /exec en la constante URL_WEBAPP de app.js (o en Datos).
  */
-const VERSION = '2026-12-03c'; // se muestra en Datos para confirmar que está desplegado
+const VERSION = '2026-12-11-v46'; // se muestra en Datos para confirmar que está desplegado
 const HOJA_USUARIOS = '_USUARIOS';
 const SESION_DIAS = 90;
 const MAX_INTENTOS = 5;
@@ -100,6 +100,9 @@ const PATRONES = {
   duracion: /tiempo|duracion|duración/i,
   seguimiento: /seguimiento/i,
   observaciones: /observacion|observación|novedad/i,
+  // Columna oculta que la app usa para reconocer filas duplicadas (un equipo
+  // reubicado conserva su fila original y además se agrega en la nueva área).
+  clave: /clave\s*registro|clave\s*de\s*registro/i,
 };
 
 function setup() {
@@ -238,7 +241,8 @@ function buscarUsuario_(ss, alias) {
 
 function guardarUsuario_(reg, cambios) {
   const campos = { salt: U.salt, pass: U.pass, tokenHash: U.tokenHash, tokenExp: U.tokenExp,
-    activo: U.activo, intentos: U.intentos, bloqueado: U.bloqueado };
+    activo: U.activo, intentos: U.intentos, bloqueado: U.bloqueado,
+    usuario: U.usuario, nombre: U.nombre, cedula: U.cedula, fecha: U.fecha, rol: U.rol };
   Object.keys(cambios).forEach(function (k) {
     if (!campos[k]) return;
     reg.hojaH.getRange(reg.fila, campos[k]).setValue(cambios[k]);
@@ -359,12 +363,16 @@ function accionAdmin_(ses, p, accion) {
       return { usuario: r.datos.usuario, nombre: r.datos.nombre, rol: r.datos.rol,
         hoja: r.datos.hoja, activo: r.datos.activo === 'SI',
         bloqueado: r.datos.bloqueado > Date.now(),
+        fecha: r.datos.fecha,
         cedula: r.datos.cedula ? '••••' + r.datos.cedula.slice(-4) : '—' };
     }) };
   }
   if (accion === 'admin_crear') return crearUsuario_(ss, p);
   if (accion === 'admin_reset') return resetUsuario_(ss, p);
   if (accion === 'admin_estado') return estadoUsuario_(ses, ss, p);
+  if (accion === 'admin_editar') return editarUsuario_(ses, ss, p);
+  if (accion === 'admin_rol') return cambiarRol_(ses, ss, p);
+  if (accion === 'admin_eliminar') return eliminarUsuario_(ses, ss, p);
   return { ok: false, error: 'Acción no reconocida' };
 }
 
@@ -413,6 +421,111 @@ function estadoUsuario_(ses, ss, p) {
   guardarUsuario_(reg, activo === 'SI' ? { activo: 'SI', intentos: 0, bloqueado: 0 }
     : { activo: 'NO', tokenHash: '', tokenExp: 0 });
   return { ok: true, usuario: reg.datos.usuario, activo: activo === 'SI' };
+}
+
+function adminsActivos_(ss, excepto) {
+  return usuarios_(ss).filter(function (r) {
+    return r.datos.rol === 'admin' && r.datos.activo === 'SI'
+      && (!excepto || r.datos.usuario !== excepto);
+  }).length;
+}
+
+function validarAliasUsuario_(alias) {
+  if (!/^[a-z0-9._-]{3,30}$/.test(alias)) {
+    return 'El usuario debe tener 3 a 30 caracteres: letras, números, punto, guion o _';
+  }
+  return '';
+}
+
+/** Corrige nombre, cédula, fecha, alias o rol de una cuenta ya creada. */
+function editarUsuario_(ses, ss, p) {
+  const reg = buscarUsuario_(ss, p.usuario);
+  if (!reg) return { ok: false, error: 'Ese usuario no existe' };
+  const esPropia = reg.datos.usuario === ses.datos.usuario;
+  const cambios = {};
+
+  if (p.nuevoUsuario !== undefined && String(p.nuevoUsuario).trim() !== '') {
+    const nuevoAlias = normalizarAlias_(p.nuevoUsuario);
+    const malo = validarAliasUsuario_(nuevoAlias);
+    if (malo) return { ok: false, error: malo };
+    if (nuevoAlias !== reg.datos.usuario) {
+      if (buscarUsuario_(ss, nuevoAlias)) return { ok: false, error: 'Ese usuario ya existe' };
+      cambios.usuario = nuevoAlias;
+    }
+  }
+
+  if (p.nombre !== undefined) cambios.nombre = String(p.nombre || '').trim()
+    || (cambios.usuario || reg.datos.usuario);
+
+  if (p.cedula !== undefined) {
+    const cedula = soloDigitos_(p.cedula);
+    if (cedula && cedula.length < 6) return { ok: false, error: 'Escribe una cédula válida' };
+    cambios.cedula = cedula;
+  }
+
+  if (p.fecha !== undefined) {
+    const fecha = normalizarFecha_(p.fecha);
+    if (fecha && !/^\d{4}-\d{2}-\d{2}$/.test(fecha)) {
+      return { ok: false, error: 'La fecha de expedición no es válida' };
+    }
+    cambios.fecha = fecha;
+  }
+
+  if (p.rol !== undefined) {
+    const rol = String(p.rol) === 'admin' ? 'admin' : 'user';
+    if (esPropia && rol !== 'admin') {
+      return { ok: false, error: 'No puedes quitarte a ti mismo el rol de administrador' };
+    }
+    if (reg.datos.rol === 'admin' && reg.datos.activo === 'SI' && rol !== 'admin'
+      && adminsActivos_(ss, reg.datos.usuario) < 1) {
+      return { ok: false, error: 'Debe quedar al menos un administrador activo' };
+    }
+    cambios.rol = rol;
+  }
+
+  if (!Object.keys(cambios).length) return { ok: false, error: 'No hay cambios para guardar' };
+  guardarUsuario_(reg, cambios);
+  return { ok: true, usuario: cambios.usuario || reg.datos.usuario,
+    nombre: cambios.nombre !== undefined ? cambios.nombre : reg.datos.nombre,
+    rol: cambios.rol || reg.datos.rol,
+    relogin: esPropia && !!cambios.usuario,
+    mensaje: 'Datos del usuario actualizados.' };
+}
+
+/** Atajo para el botón de rol: alterna administrador / usuario. */
+function cambiarRol_(ses, ss, p) {
+  const reg = buscarUsuario_(ss, p.usuario);
+  if (!reg) return { ok: false, error: 'Ese usuario no existe' };
+  const rol = String(p.rol) === 'admin' ? 'admin' : 'user';
+  return editarUsuario_(ses, ss, { usuario: reg.datos.usuario, rol: rol });
+}
+
+/** Elimina la cuenta. Su pestaña queda como respaldo oculto, no se borra. */
+function eliminarUsuario_(ses, ss, p) {
+  const reg = buscarUsuario_(ss, p.usuario);
+  if (!reg) return { ok: false, error: 'Ese usuario no existe' };
+  if (reg.datos.usuario === ses.datos.usuario) {
+    return { ok: false, error: 'No puedes eliminar tu propia cuenta' };
+  }
+  if (reg.datos.rol === 'admin' && reg.datos.activo === 'SI'
+    && adminsActivos_(ss, reg.datos.usuario) < 1) {
+    return { ok: false, error: 'Debe quedar al menos un administrador activo' };
+  }
+  const hoja = reg.datos.hoja;
+  reg.hojaH.deleteRow(reg.fila);
+  let respaldo = '';
+  if (hoja && hoja !== HOJA_USUARIOS) {
+    const usada = usuarios_(ss).some(function (r) { return r.datos.hoja === hoja; });
+    const sh = usada ? null : ss.getSheetByName(hoja);
+    if (sh) {
+      respaldo = ('~eliminado-' + hoja + '-' + Date.now()).slice(0, 99);
+      try { sh.setName(respaldo); } catch (err) { respaldo = ''; }
+      try { sh.hideSheet(); } catch (err) {}
+    }
+  }
+  return { ok: true, usuario: reg.datos.usuario, hoja: hoja, respaldo: respaldo,
+    mensaje: respaldo ? 'Usuario eliminado. Su pestaña quedó oculta como respaldo.'
+      : 'Usuario eliminado.' };
 }
 
 function respuesta(obj) {
@@ -613,7 +726,7 @@ function aplicarEstados(hoja, filas, columnas) {
     const ultima = Math.max(hoja.getLastRow(), filaEnc);
     const n = Math.max(ultima - filaEnc, 0);
     const todo = n ? hoja.getRange(filaEnc + 1, 1, n, ancho).getValues() : [];
-    const porSerial = {}, ultimaZona = {}, vacias = {}, zonas = {};
+    const porSerial = {}, porClave = {}, ultimaZona = {}, vacias = {}, zonas = {};
     let ed = '', pi = '', of = '';
     for (let i = 0; i < n; i++) {
       const fila = filaEnc + 1 + i;
@@ -633,6 +746,8 @@ function aplicarEstados(hoja, filas, columnas) {
         if (zonas[zona]) zonas[zona].ultima = fila;
         else zonas[zona] = { ed: ed, pi: pi, of: of, ultima: fila, zona: zona };
       }
+      const claveFila = col.clave ? String(todo[i][col.clave - 1] || '').trim() : '';
+      if (claveFila) porClave[claveFila] = fila;
       if (k) porSerial[k] = fila;
       else if (todo[i].every(function (v) { return !String(v || '').trim(); })) {
         // Fila que un sync anterior dejó en blanco: se reutiliza en vez de
@@ -641,8 +756,8 @@ function aplicarEstados(hoja, filas, columnas) {
         vacias[zona].push(fila);
       }
     }
-    return { porSerial: porSerial, ultimaZona: ultimaZona, vacias: vacias,
-      zonas: Object.keys(zonas).map(function (k) { return zonas[k]; }), ultima: ultima };
+    return { porSerial: porSerial, porClave: porClave, ultimaZona: ultimaZona,
+      vacias: vacias, zonas: Object.keys(zonas).map(function (k) { return zonas[k]; }), ultima: ultima };
   }
   const zonaDe = function (f) {
     return [f.edificio, f.piso, f.oficina].map(normZona).join('|');
@@ -680,7 +795,7 @@ function aplicarEstados(hoja, filas, columnas) {
   }
   const COLS_ESCRITAS = [col.edificio, col.piso, col.oficina, col.serial, col.tipo,
     col.ejecutada, col.tecnico, col.semestre, col.duracion, col.seguimiento, col.observaciones,
-    col.serialEquipo];
+    col.serialEquipo, col.clave];
 
   /**
    * breakApart() solo funciona si el rango cubre la combinación COMPLETA.
@@ -746,6 +861,7 @@ function aplicarEstados(hoja, filas, columnas) {
       [col.ejecutada, f.fecha], [col.tecnico, f.tecnico], [col.semestre, f.semestre],
       [col.duracion, f.horasTexto || f.horas], [col.seguimiento, ''],
       [col.observaciones, f.observaciones], [col.serialEquipo, f.serialEquipo || ''],
+      [col.clave, f.clave || f.serial || ''],
     ];
     // Antes: 11 llamadas setValue por equipo. Ahora: 2 setValues (se salta
     // FECHA PROGRAMADA para no convertir una posible fórmula en texto).
@@ -794,7 +910,11 @@ function aplicarEstados(hoja, filas, columnas) {
   const existentes = [], nuevos = [];
   registrados.concat(desmarcar).forEach(function (f) {
     const k = claveSerial(f.serial);
-    if (mapa.porSerial[k]) existentes.push({ f: f, fila: mapa.porSerial[k] });
+    const claveF = String(f.clave || '').trim();
+    // Primero por la clave interna (permite dos filas con el mismo serial);
+    // si la fila es del Excel original todavía no tiene clave, se busca por serial.
+    if (claveF && mapa.porClave[claveF]) existentes.push({ f: f, fila: mapa.porClave[claveF] });
+    else if (!f.nuevaUbicacion && mapa.porSerial[k]) existentes.push({ f: f, fila: mapa.porSerial[k] });
     else if (f.estado !== 'PENDIENTE') nuevos.push(f);
   });
   diagEscritura.existentes = existentes.length;
@@ -847,13 +967,25 @@ function detectarColumnas(hoja, datos) {
     serialEquipo = Math.max(hoja.getLastColumn() + 1, 13);
     try { hoja.getRange(filaEnc, serialEquipo).setValue('SERIAL EQUIPO'); } catch (err) {}
   }
+  // Columna interna para reconocer cada fila aunque haya seriales repetidos
+  // (equipo reubicado: se conserva la fila original y se agrega otra).
+  let claveCol = encontradas.clave || (typeof cols.clave === 'number' ? cols.clave + 1 : 0);
+  if (!claveCol) {
+    claveCol = Math.max(serialEquipo + 1, hoja.getLastColumn() + 1);
+    try {
+      hoja.getRange(filaEnc, claveCol).setValue('CLAVE REGISTRO');
+      if (hoja.hideColumns) hoja.hideColumns(claveCol);
+    } catch (err) {}
+  } else {
+    try { if (hoja.hideColumns) hoja.hideColumns(claveCol); } catch (err) {}
+  }
   return {
     filaEncabezado: filaEnc,
     edificio: en('edificio', 1), piso: en('piso', 2), oficina: en('oficina', 3),
     serial: en('serial', 4), tipo: en('tipo', 5), programada: en('programada', 6),
     ejecutada: en('ejecutada', 7), tecnico: en('tecnico', 8), semestre: en('semestre', 9),
     duracion: en('duracion', 10), seguimiento: en('seguimiento', 11), observaciones: en('observaciones', 12),
-    serialEquipo: serialEquipo,
+    serialEquipo: serialEquipo, clave: claveCol,
   };
 }
 
@@ -873,6 +1005,7 @@ function doGet(e) {
     if (accion === 'cambiar') return jsonp(cb, cambiarPass_(ses, p));
     if (accion === 'logout') return jsonp(cb, cerrarSesion_(ses));
     if (accion.indexOf('admin_') === 0) return jsonp(cb, accionAdmin_(ses, p, accion));
+    if (accion === 'datos') return jsonp(cb, datosIniciales_(ses));
     return jsonp(cb, pullDatos_(ses, p));
   } catch (err) {
     return jsonp(cb, { ok: false, error: String(err) });
@@ -917,14 +1050,16 @@ function pullDatos_(ses, p) {
       // datos de ejecución, la mandamos como PENDIENTE para que la app la
       // desmarque y no la cuente.
       const serialEquipo = col.serialEquipo ? String(vals[i][col.serialEquipo - 1] || '') : '';
+      const claveFila = col.clave ? String(vals[i][col.clave - 1] || '').trim() : '';
       const teniaDatos = !!(fecha || horasTexto || observaciones || String(vals[i][col.tecnico - 1] || '').trim() || serialEquipo);
       const filaSheet = col.filaEncabezado + 1 + i;
       if (!estado || estado === 'PENDIENTE') {
-        if (teniaDatos) filas.push({ serial: serial, serialEquipo: serialEquipo, estado: 'PENDIENTE', edificio: ed, piso: pi, oficina: of, fila: filaSheet, tipo: String(vals[i][col.tipo - 1] || ''), fecha: fecha, tecnico: String(vals[i][col.tecnico - 1] || ''), semestre: String(vals[i][col.semestre - 1] || ''), horasTexto: horasTexto, observaciones: observaciones });
+        if (teniaDatos) filas.push({ serial: serial, clave: claveFila || serial, serialEquipo: serialEquipo, estado: 'PENDIENTE', edificio: ed, piso: pi, oficina: of, fila: filaSheet, tipo: String(vals[i][col.tipo - 1] || ''), fecha: fecha, tecnico: String(vals[i][col.tecnico - 1] || ''), semestre: String(vals[i][col.semestre - 1] || ''), horasTexto: horasTexto, observaciones: observaciones });
         continue;
       }
       filas.push({
         serial: serial,
+        clave: claveFila || serial,
         serialEquipo: serialEquipo,
         estado: estado,
         edificio: ed,
@@ -947,4 +1082,40 @@ function pullDatos_(ses, p) {
   } catch (err) {}
   return { ok: true, version: VERSION, ultimo: ultimo,
     hoja: nombre, columnas: col, filas: filas, generado: new Date().toISOString() };
+}
+
+/** Columnas del backend (1-based) al formato que entiende la app (0-based). */
+function columnasApp_(col) {
+  const out = { headerRow: Math.max(0, Number(col.filaEncabezado || 1) - 1) };
+  ['edificio', 'piso', 'oficina', 'serial', 'tipo', 'programada', 'ejecutada',
+    'tecnico', 'semestre', 'duracion', 'seguimiento', 'observaciones',
+    'serialEquipo', 'clave'].forEach(function (k) {
+    out[k] = Math.max(0, Number(col[k] || 1) - 1);
+  });
+  return out;
+}
+
+/** Devuelve la pestaña completa (valores + registros) para reconstruir la app
+ *  cuando el teléfono se instaló/actualizó y perdió el cronograma local. */
+function datosIniciales_(ses) {
+  const nombre = String(ses.datos.hoja || '').trim();
+  const hoja = nombre ? ses.ss.getSheetByName(nombre) : null;
+  if (!hoja) return { ok: false, error: 'Tu pestaña no existe. Pide al administrador que la cree.' };
+  const pull = pullDatos_(ses, {});
+  const ultima = hoja.getLastRow();
+  if (ultima < 1) {
+    return { ok: true, version: VERSION, hoja: nombre, valores: [], columnas: null,
+      filas: [], vacia: true, generado: new Date().toISOString() };
+  }
+  const ancho = Math.max(hoja.getLastColumn(), 12);
+  const valores = hoja.getRange(1, 1, ultima, ancho).getValues().map(function (fila) {
+    return fila.map(function (v) {
+      if (v instanceof Date) return Utilities.formatDate(v, 'America/Bogota', 'yyyy-MM-dd HH:mm');
+      return v == null ? '' : v;
+    });
+  });
+  return { ok: true, version: VERSION, hoja: nombre,
+    columnas: columnasApp_(pull.columnas || detectarColumnas(hoja, null)),
+    valores: valores, filas: pull.filas || [], vacia: false,
+    generado: pull.generado || new Date().toISOString() };
 }

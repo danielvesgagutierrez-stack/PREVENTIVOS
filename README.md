@@ -21,6 +21,9 @@ Todos usan **la misma Web App y el mismo Google Sheet del administrador**, pero 
 - **Recuperación** desde el login con usuario + cédula + fecha de expedición.
 - Cada usuario ve únicamente su pestaña. El backend ignora el nombre de hoja que envíe la app y usa siempre la pestaña de la sesión.
 - La pestaña `_USUARIOS` (oculta) guarda las cuentas: contraseñas con hash SHA-256, salt y pepper; nunca en texto plano.
+- **Acceso rápido:** si el usuario dejó guardados sus datos, al abrir la app solo aparecen **Entrar** y **Usar otra cuenta**; no hay que volver a escribir el alias. El formulario manual ya no muestra huella ni «olvidar»; esas opciones viven en **Mi cuenta**.
+- **Instalación o actualización limpia:** si el teléfono no tiene cronograma local pero la pestaña del usuario sí tiene datos, la app los reconstruye sola al iniciar sesión (`accion=datos`). No hay que volver a subir el Excel.
+- **Panel del administrador completo:** crear, editar alias/nombre/cédula/fecha, cambiar rol, reset, activar/desactivar y **eliminar** usuarios. El admin no puede eliminarse, desactivarse ni quitarse el rol a sí mismo, y el sistema no permite quedarse sin administrador activo.
 
 ## Reglas del informe final
 
@@ -28,12 +31,13 @@ Todos usan **la misma Web App y el mismo Google Sheet del administrador**, pero 
 - **Fecha seguimiento (K):** queda **en blanco** (la llena otra persona).
 - **Tiempo ejecución (J):** se registra por equipo; la app muestra el total en el resumen.
 - **Observaciones (L):** "sin novedades", la novedad escrita, "no se encuentra…" o "Reasignado desde…".
-- **Cambio de dependencia:** si escaneas en un área distinta a la que aparece en la hoja, la app te avisa; al marcar en azul actualiza edificio/piso/oficina en el informe.
+- **Cambio de dependencia (ALTA azul):** si escaneas un equipo en un área distinta a la que aparece en la hoja y lo marcas en azul, **la fila original queda intacta** en su área y se **inserta una fila nueva** en el área de destino. En el informe final se ven las dos: la original sin tocar y la copia azul reubicada, cada una con su propia `CLAVE REGISTRO`.
 - Se conservan las columnas A-L del archivo original y se colorea el número de inventario según el estado.
 - **Número de inventario en negro:** el fondo de la celda toma el color del estado, pero la fuente siempre se fuerza a negro (tanto al subir el cronograma como al guardar).
 - **Equipos nuevos en su área:** al dar de alta o reasignar, el equipo se inserta justo después del último registro real de su misma dependencia (por ejemplo junto a *Antiguo Masira*), no al final. El JS calcula el final real de cada área incluso cuando edificio/piso/oficina vienen en celdas combinadas verticalmente, ignora filas vacías de borde y compara los nombres ignorando tildes y espacios dobles. Si el área cambió mucho de nombre, usa una coincidencia única por edificio/oficina o piso/oficina; solo si hay duda lo deja al final para no escribirlo en un área equivocada. El **informe .xlsx** aplica la misma regla: inserta cada alta dentro de su área, conserva las áreas y fechas que estaban en celdas combinadas y deja el resto del cronograma en su sitio.
 - **Escritura verificada:** el backend obtiene las combinaciones reales con `getMergedRanges()` y parte **solo la combinación completa** que toca la fila que se va a escribir (A, B, C, F, G y K son columnas combinadas en el cronograma). Después vuelve a unir el resto para conservar el formato, escribe serial, tipo, fecha, horas, observaciones y fondo, y comprueba que el serial **y el color** quedaron grabados. Si algo falla, lo registra y lo muestra en la app.
-- **Diagnóstico visible:** en *Datos → Google Sheets* aparecen la **versión del script**, la hora del último envío, cuántas filas se escribieron y los errores reales de Apps Script. Si la versión dice «sin respuesta» o es anterior a `2026-12-03c`, el Web App sigue ejecutando código viejo: hay que crear una **nueva versión** en Implementar → Administrar.
+- **Diagnóstico visible:** en *Datos → Google Sheets* aparecen la **versión del script**, la hora del último envío, cuántas filas se escribieron y los errores reales de Apps Script. Si la versión dice «sin respuesta» o es anterior a `2026-12-11-v46`, el Web App sigue ejecutando código viejo: hay que crear una **nueva versión** en Implementar → Administrar.
+- **Descarga real del informe:** dentro de la APK se guarda con *Filesystem* y se abre el menú *Compartir*; en el navegador se usa la hoja de compartir del sistema o la descarga directa. Ya no se queda solo en el aviso «Informe listo».
 - **Sin filas dobles:** si un sync anterior dejó una fila en blanco, el siguiente registro la reutiliza en vez de insertar otra. Tampoco se inserta nada al escanear/buscar un serial que ya está registrado.
 - **Escanear no depende del "área actual":** al leer un código la app solo consulta si el serial está en el cronograma y muestra a qué área pertenece según la hoja. Ya no muestra el aviso de "márcalo en azul" por comparar con el área desde la que se entró. Si el serial no está, se ofrece darlo de alta eligiendo la dependencia donde se encontró.
 
@@ -53,6 +57,7 @@ Todos usan **la misma Web App y el mismo Google Sheet del administrador**, pero 
 | `vendor/` | ZXing (barras/QR), SheetJS (XLSX), JsBarcode (etiquetas) y **ExcelJS** (informe final con estilos), locales para funcionar sin internet |
 | `apps-script/Code.gs` | Backend multiusuario: login, sesiones, `_USUARIOS`, panel admin, `pull` y escritura aislada por pestaña |
 | `sw.js`, `manifest.webmanifest`, `icons/` | Instalable como app y offline |
+| `DESPLIEGUE-v46.md` | Pasos exactos para publicar backend + PWA + APK de la versión v46 |
 | `README.md` | Esta guía |
 
 ## 1) Probar en la PC
@@ -132,8 +137,9 @@ En la app entra con `admin` → botón de cuenta (arriba a la derecha) → **Adm
 
 - **Crear usuario**: alias, nombre completo, cédula, fecha de expedición y rol. Al crearlo se crea en el Sheet una **pestaña vacía con el alias** (ej. `daniel`). La contraseña inicial es **la cédula**.
 - El usuario la cambia al entrar en **Mi cuenta → Cambiar mi contraseña**.
-- **Reset** devuelve la contraseña a la cédula y cierra sus sesiones. **Desactivar** impide entrar y anula el token; **Activar** lo habilita de nuevo.
-- El admin no puede desactivarse a sí mismo.
+- **Editar** permite cambiar alias, nombre, cédula, fecha de expedición y rol. Si el admin cambia su propio alias, la app pide entrar de nuevo. Cambiar el alias **no renombra la pestaña** del Sheet: los datos siguen en la pestaña creada originalmente (la columna `HOJA` de `_USUARIOS` manda).
+- **Reset** devuelve la contraseña a la cédula y cierra sus sesiones. **Desactivar** impide entrar y anula el token; **Activar** lo habilita de nuevo. **Eliminar** borra la cuenta (la pestaña del Sheet no se borra).
+- El admin no puede eliminarse, desactivarse ni quitarse el rol a sí mismo, y tampoco se puede dejar el sistema sin **al menos un administrador activo**.
 - Usa alias cortos, sin espacios ni tildes (`daniel`, `maria`, `jorge`).
 
 ### Primer uso de cada usuario
@@ -142,6 +148,8 @@ En la app entra con `admin` → botón de cuenta (arriba a la derecha) → **Adm
 2. Entra con su alias y su cédula como contraseña → cámbiala.
 3. **Subir cronograma** → elige su Excel y la hoja del mantenimiento (ej. `2026-B`). El archivo queda guardado en el teléfono para generar el informe final.
 4. Trabaja normal: escanear, registrar, sincronizar e informe. Todo va a **su pestaña** del Sheet del admin.
+
+> **Si la pestaña del usuario ya tiene datos** (por ejemplo, reinstaló la APK o cambió de teléfono), no necesita volver a subir el Excel: al entrar, la app detecta que no hay cronograma local y lo reconstruye desde su pestaña.
 
 > El nombre de la hoja del Excel (`2026-B`) es solo local. En el Sheet, los datos del usuario viven en la pestaña con su alias (`daniel`). Varios usuarios pueden partir del mismo Excel base; cada uno tendrá su pestaña independiente.
 
@@ -190,10 +198,10 @@ Si no hay internet, el registro queda en cola en el teléfono y se envía solo a
 
 Con el servidor local encendido (`python -m http.server 8016`), desde la consola del navegador se cargan:
 
-- `tools/mock_test_sync.js`: **43 pasos** con un Google Sheets simulado. Cubre `setup()`, login, creación de usuarios, contraseñas con hash, sesiones, recuperación, reset, desactivación, escritura, colores, fechas, combinadas, altas, `pull` y **aislamiento entre pestañas** (un usuario no lee ni escribe la de otro).
+- `tools/mock_test_sync.js`: **112 pasos** con un Google Sheets simulado. Cubre `setup()`, login, creación de usuarios, contraseñas con hash, sesiones, recuperación, reset, desactivación, escritura, colores, fechas, combinadas, altas, altas reubicadas sin mover el original, `pull`, `accion=datos`, panel admin completo (editar, rol, eliminar, protección del propio admin) y **aislamiento entre pestañas** (un usuario no lee ni escribe la de otro).
 - `tools/mock_areas_reales.js`: **6 pasos** sobre las **76 áreas reales** del cronograma (primera, intermedia, última y dos altas en la misma área).
 
-Ambos deben terminar en **43/43** y **6/6**, sin filas originales perdidas. El informe final se validó además con el Excel real: las altas quedan dentro de su área, con su color, fecha y serial de equipo, y `FECHA SEGUIMIENTO` vacía.
+Ambos deben terminar en **112/112** y **6/6**, sin filas originales perdidas. El informe final se validó además con el Excel real: las altas quedan dentro de su área, con su color, fecha y serial de equipo, y `FECHA SEGUIMIENTO` vacía.
 
 ## 6) Etiquetas
 
@@ -220,14 +228,14 @@ El APK trae la app completa dentro (no depende de internet), usa la cámara y gu
 El sello aparece en **Inicio**, justo debajo del nombre del archivo, y también en **Datos → Diagnóstico**. Debe aparecer algo como:
 
 ```
-App instalada: 2026-12-03-v43 · a1b2c3d · 2026-12-03T11:47Z
+App instalada: 2026-12-11-v46 · a1b2c3d · 2026-12-11T11:47Z
 ```
 
 El texto después del `·` es el **commit de GitHub con el que se compiló**. Si dice `local` o un commit anterior, el celular todavía tiene la APK vieja o el navegador sirvió una copia en caché. En ese caso toca **↻ Forzar actualización (borrar caché y recargar)** y reinstala el APK.
 
 > **Android conserva `localStorage` y la caché del WebView al actualizar una APK.** Por eso los cronogramas y registros de pruebas pueden seguir apareciendo aunque el código sea nuevo. En esta versión multiusuario:
-> - las claves de guardado cambiaron a `_v5` y van separadas por usuario (los datos viejos de `_v4` quedan ahí, **no se migran**: se empieza limpio);
-> - la URL del Web App y la sesión usan `prev_config_v5` y `prev_sesion_v5`;
+> - las claves de guardado cambiaron a `_v6` y van separadas por usuario (los datos viejos de `_v4`/`_v5` quedan ahí, **no se migran**: se empieza limpio). Si la pestaña del usuario ya tenía datos, se restauran solos al entrar;
+> - la URL del Web App y la sesión usan `prev_config_v6` y `prev_sesion_v6`;
 > - la APK **no registra service worker** (los archivos ya vienen dentro del paquete) y borra cachés antiguas al abrir;
 > - cada compilación usa `https://localhost` y recursos con `?v=<commit>`, así Android no puede reutilizar la caché de una APK anterior.
 >
@@ -251,6 +259,7 @@ El texto después del `·` es el **commit de GitHub con el que se compiló**. Si
 
 ## Límites conocidos
 
+- La descarga real del informe dentro de la APK necesita los plugins nativos **Filesystem** y **Share**. La APK construida con el workflow actual ya los incluye; una APK vieja (anterior a v46) solo muestra el aviso y no guarda el archivo.
 - Las fotos se guardan solo en el teléfono; no se suben a Sheets.
 - El informe final se genera con ExcelJS a partir del archivo original; si el archivo tiene macros o elementos muy especiales, puede perderse algún detalle decorativo (los datos y colores de la hoja se conservan).
 - El cronograma original tiene columnas combinadas (por ejemplo `FECHA EJECUTADA` abarca 20 filas). El informe separa esas celdas para poder escribir fecha, horas y observaciones **por equipo**. `FECHA PROGRAMADA` y `FECHA SEGUIMIENTO` se dejan como estaban (esta última, en blanco).
